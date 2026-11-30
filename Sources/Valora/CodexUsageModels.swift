@@ -30,6 +30,8 @@ struct CodexRateLimits: Equatable, Sendable {
     let resetCredits: [CodexResetCredit]
     let observedAt: Date
 
+    var planType: String? = nil
+
     var hasQuotaWindows: Bool { fiveHour != nil || week != nil }
 }
 
@@ -65,6 +67,15 @@ struct CodexUsageSnapshot: Equatable, Sendable {
     /// Set when a later background read failed but an earlier successful
     /// snapshot is still displayed.
     var refreshErrorMessage: String? = nil
+
+    var planType: String? = nil
+
+    var idleRemainingPercent: Int? {
+        let prefersWeek = planType?.lowercased().hasPrefix("pro") == true
+        let first = prefersWeek ? week : fiveHour
+        let second = prefersWeek ? fiveHour : week
+        return (first?.remainingPercent ?? second?.remainingPercent).map { Int($0.rounded()) }
+    }
 
     var hasSuccessfulData: Bool { status == .ready && observedAt != nil }
 
@@ -176,7 +187,7 @@ enum CodexRateLimitsParser {
         let credits = parseResetCredits(root.value(forKeys: ["rateLimitResetCredits", "rate_limit_reset_credits"]))
         return CodexRateLimits(fiveHour: fiveHour, week: week,
                                resetAvailableCount: credits.count, resetCredits: credits.credits,
-                               observedAt: now)
+                               observedAt: now, planType: bucket?.value(forKeys: ["planType", "plan_type"]) as? String)
     }
 
     private static func legacyBucket(_ root: [String: Any], key: String?) throws -> [String: Any]? {

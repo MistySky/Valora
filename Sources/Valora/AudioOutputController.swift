@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NativeBridge
 import ReferenceCore
 
@@ -54,6 +55,7 @@ struct AudioOutputState: Equatable {
 final class AudioOutputController {
     unowned let model: AppModel
     private var timer: Timer?
+    private var musicSubscription: AnyCancellable?
     private var lastAudible: [String: Double] = [:]
     private var pendingWrite: AudioWriteTask?
     private var pendingRefresh: AudioWriteTask?
@@ -62,29 +64,46 @@ final class AudioOutputController {
     private let volumeWriter: (String, Double) -> Bool
     private let muteWriter: (String, Bool) -> Bool
     private let scheduler: AudioWriteScheduling
+    private let readOutput: () -> [AnyHashable: Any]
     init(_ model: AppModel,
          volumeWriter: @escaping (String, Double) -> Bool = { ARSetOutputVolume($0, $1) },
          muteWriter: @escaping (String, Bool) -> Bool = { ARSetOutputMuted($0, $1) },
-         scheduler: AudioWriteScheduling? = nil) {
+         scheduler: AudioWriteScheduling? = nil,
+         readOutput: @escaping () -> [AnyHashable: Any] = { ARAudioOutputSnapshot() }) {
         self.model = model
         self.volumeWriter = volumeWriter
         self.muteWriter = muteWriter
         self.scheduler = scheduler ?? DispatchAudioWriteScheduler()
+        self.readOutput = readOutput
     }
     func start() {
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+        guard musicSubscription == nil else { return }
+        musicSubscription = model.settings.$nowPlayingEnabled.removeDuplicates().sink { [weak self] enabled in
+            guard let self else { return }
+            if enabled {
+                self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                }
+                self.refresh()
+            } else {
+                self.stopPolling()
+            }
         }
     }
     func stop() {
+        musicSubscription = nil
+        stopPolling()
+    }
+    private func stopPolling() {
         timer?.invalidate(); timer = nil
         pendingWrite?.cancel(); pendingWrite = nil
         pendingRefresh?.cancel(); pendingRefresh = nil
+        localTarget = nil
+        suppressionUntil = 0
     }
     func refresh() {
-        guard !model.previewMode else { return }
-        let d = ARAudioOutputSnapshot()
+        guard timer != nil, !model.previewMode else { return }
+        let d = readOutput()
         var state = AudioOutputState(uid: d["uid"] as? String ?? "", name: d["name"] as? String ?? "",
             modelUID: d["modelUID"] as? String ?? "", kind: d["kind"] as? String ?? "", port: d["port"] as? String ?? "",
             volume: (d["volume"] as? NSNumber)?.doubleValue ?? 0, muted: d["muted"] as? Bool ?? false,
@@ -102,6 +121,7 @@ final class AudioOutputController {
         setVolume(VolumeStep.target(current: current, action: action, fine: fine), expectedUID: model.output.uid)
     }
     func setVolume(_ value: Double, expectedUID: String) {
+        guard timer != nil else { return }
         guard value.isFinite, model.output.uid == expectedUID else { refresh(); return }
         let target = min(1, max(0, value))
         let speed = model.settings.volumePreferences.speed
@@ -131,6 +151,7 @@ final class AudioOutputController {
         pendingWrite = work
     }
     func toggleMute() {
+        guard timer != nil else { return }
         let output = model.output
         if output.effectivelyMuted {
             // A zero-volume slider can have its native mute bit unset. Restore

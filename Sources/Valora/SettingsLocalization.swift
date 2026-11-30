@@ -50,7 +50,6 @@ enum SettingsText {
         "Share feedback regarding bugs, suggested features, or provide other valuable input.": "欢迎反馈使用中遇到的问题，提出功能建议或分享其他意见。",
         "Local build · UI reconstruction": "本地构建 · 界面复刻",
         "Send Feedback...": "发送反馈…", "Join Discord...": "加入 Discord 社区…",
-        "Expand the current activity when the pointer rests on the notch.": "将指针停留在刘海上时，展开当前活动。",
         "Cycle between available live activities.": "在可用的实时活动之间循环切换。",
         "Dismiss the current activity.": "关闭当前活动。",
         "s": "秒", "m": "分", "px": "像素", "%": "%"

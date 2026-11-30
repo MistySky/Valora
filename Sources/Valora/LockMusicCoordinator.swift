@@ -78,7 +78,7 @@ final class LockMusicCoordinator: ObservableObject {
     private let eventSource: any LockSystemEventSource
     private let scheduler: any LockScheduling
     private let collapsePresentation: (@escaping () -> Void) -> Void
-    private let geometryAnimator: any LockGeometryAnimating
+    private let geometryAnimator: any NotchRetractionAnimating
     private let clock: () -> TimeInterval
     private let notchWindowProvider: @MainActor () -> (any LockNotchWindow)?
     private let notchWindowUpdates: AnyPublisher<Int?, Never>
@@ -137,7 +137,7 @@ final class LockMusicCoordinator: ObservableObject {
          eventSource: any LockSystemEventSource = LockAppKitEventSource(),
          scheduler: any LockScheduling = LockAsyncScheduler(),
          collapsePresentation: ((@escaping () -> Void) -> Void)? = nil,
-         geometryAnimator: any LockGeometryAnimating = LockSwiftUIGeometryAnimator(),
+         geometryAnimator: any NotchRetractionAnimating = SwiftUINotchRetractionAnimator(),
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          sessionLocked: @escaping () -> Bool = {
              (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
@@ -165,16 +165,6 @@ final class LockMusicCoordinator: ObservableObject {
 
     var enabled: Bool { started }
     private func isCurrent(_ epoch: UInt64) -> Bool { started && epoch == sessionEpoch }
-    /// The compact lock activity must use the same horizontal expansion feel as
-    /// the normal music activity. PresentationController's media idle/activity
-    /// animation is spring(duration: 0.35, bounce: -0.2); the lock glyph itself
-    /// keeps its own existing .45/.2 open/close animation.
-    private var activityAnimation: Animation {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? .easeOut(duration: 0.12)
-            : .spring(duration: 0.35, bounce: -0.2)
-    }
-
     func setEnabled(_ enabled: Bool) {
         if enabled { startIfNeeded() } else { stop() }
     }
@@ -351,7 +341,7 @@ final class LockMusicCoordinator: ObservableObject {
                     guard let self, self.isCurrent(epoch) else { return }
                     var locked = self.model.lockIndicator
                     guard locked.completeLocking(token: neutralToken) else { return }
-                    withAnimation(self.activityAnimation) {
+                    withAnimation(CompactNotchMotion.appearance) {
                         self.model.lockIndicator = locked
                         self.refresh(epoch: epoch)
                     }
@@ -429,7 +419,7 @@ final class LockMusicCoordinator: ObservableObject {
                     guard let self, self.isCurrent(epoch) else { return }
                     var restored = self.model.lockIndicator
                     guard restored.finishRestoring(token: restoreToken) else { return }
-                    withAnimation(self.activityAnimation) {
+                    withAnimation(CompactNotchMotion.appearance) {
                         self.model.lockIndicator = restored
                         self.model.isSessionLocked = false
                         self.refresh(epoch: epoch)

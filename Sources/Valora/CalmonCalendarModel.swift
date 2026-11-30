@@ -444,10 +444,7 @@ final class CalmonCalendarModel {
     /// read or displayed in this product slice.
     func refreshCalendarHolidays() {
         guard started, panelVisible, calendarModuleVisible, readGate() else {
-            if !readGate() {
-                provider.invalidateEvents()
-                rebuild()
-            }
+            if !readGate(), provider.releaseHolidaySource() { rebuild() }
             return
         }
         refreshHolidayRangeIfVisible()

@@ -54,8 +54,10 @@ actor QQMusicLyricsService: LyricsProviding {
     }
 
     func lyrics(for request: LyricsRequest) async throws -> LyricsFetchResult {
+        try Task.checkCancellation()
         let key = Self.cacheKey(request)
         if let cached = await cache.get(key) { return cached }
+        try Task.checkCancellation()
 
         // A canceled old A must not be joined by a fresh A. The ID check below
         // also prevents an old completion from deleting the replacement entry.
@@ -96,6 +98,7 @@ actor QQMusicLyricsService: LyricsProviding {
 
     private static func fetch(_ request: LyricsRequest,
                               client: any LyricsHTTPClient) async throws -> LyricsFetchResult {
+        try Task.checkCancellation()
         let searchURL = try makeSearchURL(request)
         let (searchData, searchStatus) = try await client.data(for: URLRequest(url: searchURL))
         guard !Task.isCancelled else { throw CancellationError() }

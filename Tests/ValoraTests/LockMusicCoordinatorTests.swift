@@ -133,7 +133,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         }
     }
 
-    final class GeometryAnimatorSpy: LockGeometryAnimating {
+    final class GeometryAnimatorSpy: NotchRetractionAnimating {
         var commits = 0
         var pending: [(changes: () -> Void, completion: () -> Void)] = []
         func animate(_ changes: @escaping @MainActor () -> Void,
@@ -344,7 +344,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
-    func testChangingLockDisplayMovesOverlayAndCardsAndRestoresChoiceOnReconnect() async throws {
+    func testSharedDisplayMovesOverlayAndCardsAndPersistsFallback() async throws {
         let internalScreen = DisplayDescriptor(id: "internal", name: "Internal", frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
             safeAreaTop: 32, auxiliaryLeftWidth: 771, auxiliaryRightWidth: 771, menuBarHeight: 32, isBuiltIn: true)
         let external = DisplayDescriptor(id: "external", name: "External", frame: CGRect(x: -1920, y: 300, width: 1920, height: 1080),
@@ -370,14 +370,16 @@ final class LockMusicCoordinatorTests: XCTestCase {
         draft.binding(LockMusicPreferences.displayKey, LockMusicPreferences.automaticDisplay).wrappedValue = chosen
         await drain()
         assertTarget(external)
-        XCTAssertEqual(settings.selectedDisplay, "Main display")
+        XCTAssertEqual(settings.selectedDisplay, chosen)
         screens = [internalScreen]
+        draft.reconcileDisplaySelection(in: screens)
         events.onScreensChanged?()
         assertTarget(internalScreen)
-        XCTAssertEqual(RevivalSettings(defaults: defaults).lockPreferences.display, chosen)
+        XCTAssertEqual(RevivalSettings(defaults: defaults).lockPreferences.display, "Built-in display")
         screens = [external, internalScreen]
+        draft.reconcileDisplaySelection(in: screens)
         events.onScreensChanged?()
-        assertTarget(external)
+        assertTarget(internalScreen)
     }
 
     func testAllDisplaysSharesPlaybackSessionAndCleansUpEveryWindow() throws {
@@ -405,7 +407,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertEqual(visibleCenters(624), [a.frame.midX, b.frame.midX])
         XCTAssertEqual(visibleCenters(385), [a.frame.midX, b.frame.midX])
         XCTAssertTrue(visible(385).allSatisfy { !$0.ignoresMouseEvents && $0.rootView != nil && space.attached.contains($0.windowNumber) })
-        XCTAssertEqual(settings.selectedDisplay, "Main display")
+        XCTAssertEqual(settings.selectedDisplay, "All displays")
         XCTAssertEqual(sound.lockCount, 1)
         let firstCard = try XCTUnwrap(visible(385).first { $0.frame.midX == a.frame.midX })
         let removedCard = try XCTUnwrap(visible(385).first { $0.frame.midX == b.frame.midX })

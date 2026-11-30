@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import IOKit.pwr_mgt
 import notify
@@ -8,7 +9,7 @@ final class DisplayPowerMonitor {
     typealias ChangeHint = @MainActor @Sendable () -> Void
     typealias ObserveChanges = @MainActor (@escaping ChangeHint) -> () -> Void
 
-    private(set) var allDisplaysAsleep = false
+    @Published private(set) var allDisplaysAsleep = false
     var onChange: ((Bool) -> Void)?
 
     private let readAllDisplaysAsleep: () -> Bool
@@ -20,6 +21,15 @@ final class DisplayPowerMonitor {
          observeChanges: @escaping ObserveChanges = observeSystemChanges) {
         self.readAllDisplaysAsleep = readAllDisplaysAsleep
         self.observeChanges = observeChanges
+    }
+
+    func followSettings(_ settings: RevivalSettings) -> AnyCancellable {
+        settings.$nowPlayingEnabled.combineLatest(settings.$codexUsageEnabled)
+            .map { music, quota in music || quota }
+            .removeDuplicates()
+            .sink { [weak self] needed in
+                if needed { self?.start() } else { self?.stop() }
+            }
     }
 
     func start() {

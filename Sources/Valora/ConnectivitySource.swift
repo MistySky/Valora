@@ -27,11 +27,8 @@ final class NativeConnectedAudioSource: ConnectedAudioSource, @unchecked Sendabl
     private var acceptanceStartedAt: TimeInterval?
 
     func snapshot() async -> ConnectedAudioSnapshot {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: self.read())
-            }
-        }
+        await queue.readUnlessCancelled { self.read() }
+            ?? ConnectedAudioSnapshot(devices: [], output: "")
     }
 
     private func read() -> ConnectedAudioSnapshot {

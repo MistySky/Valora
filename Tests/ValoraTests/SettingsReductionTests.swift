@@ -23,7 +23,11 @@ final class SettingsReductionTests: XCTestCase {
         model.playing = true
         settings.nowPlayingEnabled = true
         settings.autoCollapse = false
-        coordinator = WindowCoordinator(model)
+        let display = DisplayDescriptor(id: "test", name: "Offscreen fixture",
+            frame: CGRect(x: -20000, y: -20000, width: 1920, height: 1080),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        let inside = CGPoint(x: display.frame.midX, y: display.frame.maxY - 8)
+        coordinator = WindowCoordinator(model, displayProvider: { [display] }, pointerLocationProvider: { inside })
         coordinator.start(trackPointer: false)
     }
 
@@ -35,11 +39,19 @@ final class SettingsReductionTests: XCTestCase {
     }
 
     func testHoverDelayExpandsAndCanBeCancelledByDisable() async {
+        settings.hoverEnabled = false
+        coordinator.pointerChanged(true)
+        XCTAssertFalse(coordinator.hasPendingHoverExpansion)
+        coordinator.pointerChanged(false)
+        settings.bluetoothEnabled = true
+        model.devices = [.init(id: "fixture", name: "AirPods", left: 55, right: 81,
+                               single: nil, active: true, isAirPods: true)]
         settings.hoverEnabled = true
         settings.hoverDelay = 0.05
         coordinator.pointerChanged(true)
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertTrue(model.expanded, "hover delay must reach the real expansion consumer")
+        XCTAssertFalse(model.expandedShowsMonitor, "Hover opens the music player even when monitoring data exists")
         coordinator.pointerChanged(false)
         coordinator.collapse()
 
@@ -47,6 +59,7 @@ final class SettingsReductionTests: XCTestCase {
         settings.hoverDelay = 0.15
         coordinator.pointerChanged(true)
         settings.hoverEnabled = false
+        XCTAssertFalse(coordinator.hasPendingHoverExpansion)
         try? await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertFalse(model.expanded, "disabling hover must cancel a pending expansion")
     }
@@ -96,8 +109,8 @@ final class SettingsReductionTests: XCTestCase {
                            "songTitleBadge", "Favorite", "Shuffle", "Repeat", "Copy"] {
             XCTAssertFalse(settingsView.contains(removedRow), "removed setting row remains: \(removedRow)")
         }
-        for keptRow in ["Launch at login", "Force simulated notch", "Display on",
-                        "Expand on hover", "Hover delay", "Now Playing", "toggle(\"Lyrics\", \"showLyrics\")"] {
+        for keptRow in ["Launch at login", "Force simulated notch", "显示于",
+                        "Expand on hover", "Hover delay", "Now Playing", "toggle(\"刘海屏歌词\", \"showLyrics\")"] {
             XCTAssertTrue(settingsView.contains(keptRow), "retained setting row missing: \(keptRow)")
         }
         XCTAssertFalse(settingsView.contains("Use live waveform"), "removed live-waveform row remains")
@@ -131,13 +144,13 @@ final class SettingsReductionTests: XCTestCase {
         XCTAssertEqual(SettingsSidebar.groups.map(\.title), [nil, "刘海屏", "菜单栏", "Valora"])
         XCTAssertEqual(SettingsSidebar.groups.map { $0.pages.map(\.displayTitle) }, [
             ["通用"],
-            ["音乐", "锁定屏幕", "设备连接"],
-            ["日历", "系统监控", "Codex 用量"],
+            ["音乐", "锁定屏幕", "设备连接", "Codex 用量"],
+            ["日历", "系统监控"],
             ["关于"]
         ])
         XCTAssertEqual(SettingsPage.allCases.map(\.displayTitle),
-                       ["通用", "音乐", "锁定屏幕", "设备连接",
-                        "日历", "系统监控", "Codex 用量", "关于"])
+                       ["通用", "音乐", "锁定屏幕", "设备连接", "Codex 用量",
+                        "日历", "系统监控", "关于"])
         XCTAssertEqual(SettingsSidebar.orderedPages.count, Set(SettingsSidebar.orderedPages).count)
         XCTAssertFalse(SettingsPage.allCases.map(\.displayTitle).contains("刘海屏"))
         XCTAssertFalse(SettingsPage.allCases.map(\.displayTitle).contains("菜单栏"))
@@ -147,11 +160,11 @@ final class SettingsReductionTests: XCTestCase {
         XCTAssertTrue((12...16).contains(SettingsLayout.titleContentGap))
     }
 
-    func testHoverControlsAreInsideMusicCardAfterDisplayRow() throws {
+    func testHoverControlsFollowDisplayRow() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let text = try String(contentsOf: root.appendingPathComponent("Sources/Valora/SettingsView.swift"), encoding: .utf8)
-        let display = try XCTUnwrap(text.range(of: "DisplaySetting(value: draft.binding(\"showOnDisplay\""))
+        let display = try XCTUnwrap(text.range(of: "let stored = draft.value(\"showOnDisplay\""))
         let hover = try XCTUnwrap(text.range(of: "SettingsToggleRow(title: \"Expand on hover\""))
         XCTAssertLessThan(display.lowerBound, hover.lowerBound)
         XCTAssertFalse(text.contains("heading(\"Behaviour\")"))
@@ -197,11 +210,8 @@ final class SettingsReductionTests: XCTestCase {
     }
 
     func testDisplayChoiceIconsAreDistinctAndMapped() {
-        XCTAssertEqual(SettingsDisplayCatalog.symbol(for: "Main display"), "desktopcomputer")
-        XCTAssertEqual(SettingsDisplayCatalog.symbol(for: "All displays"), "display.2")
         XCTAssertEqual(SettingsDisplayCatalog.symbol(for: "Built-in display"), "laptopcomputer")
         XCTAssertEqual(SettingsDisplayCatalog.symbol(for: "U2701B"), "display")
-        XCTAssertNotEqual(SettingsDisplayCatalog.symbol(for: "Main display"),
-                          SettingsDisplayCatalog.symbol(for: "All displays"))
+
     }
 }

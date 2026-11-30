@@ -5,6 +5,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import os
 
 /// Owns the single 3 s monitoring schedule, the raw Mach/libproc reads and the
 /// current whole-machine snapshot. Menu bar, rings, capacity text and the
@@ -88,6 +89,7 @@ final class SystemMonitor {
     private(set) var sampleCompletionCount = 0
     private(set) var staleSampleDiscardCount = 0
     private var pendingImmediate = false
+    private var sessionAllowsSampling = OSAllocatedUnfairLock(initialState: false)
     private var nextDiskRead = DispatchTime.now()
     private var previousTicks: CPUTicks?
     private var previousTicksAt: DispatchTime?
@@ -99,10 +101,12 @@ final class SystemMonitor {
     /// production app constructs SystemMonitor without a reader, so opening a
     /// panel never enumerates running applications or reads process memory.
     nonisolated(unsafe) private let reader: (any AppMemoryReading)?
-    private let sampleQueue = DispatchQueue(label: "com.calmon.monitoring.sample", qos: .utility)
+    private let sampleQueue: DispatchQueue
 
-    init(reader: (any AppMemoryReading)? = nil) {
+    init(reader: (any AppMemoryReading)? = nil,
+         sampleQueue: DispatchQueue = DispatchQueue(label: "com.calmon.monitoring.sample", qos: .utility)) {
         self.reader = reader
+        self.sampleQueue = sampleQueue
     }
 
     // MARK: - Lifecycle
@@ -110,6 +114,7 @@ final class SystemMonitor {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        sessionAllowsSampling = OSAllocatedUnfairLock(initialState: true)
         generation &+= 1
         previousTicks = nil
         previousTicksAt = nil
@@ -120,12 +125,13 @@ final class SystemMonitor {
         timer.tolerance = 0.3
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        tick()
+        tick(force: isSampling)
     }
 
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        sessionAllowsSampling.withLock { $0 = false }
         generation &+= 1
         pendingImmediate = false
         timer?.invalidate()
@@ -192,8 +198,16 @@ final class SystemMonitor {
         let runningApps = wantApps ? (self.reader?.runningApplications() ?? []) : []
         let taskGeneration = generation
 
+        let mayRead = sessionAllowsSampling
         sampleQueue.async { [weak self] in
             guard let self else { return }
+            guard mayRead.withLock({ $0 }) else {
+                Task { @MainActor in
+                    self.staleSampleDiscardCount &+= 1
+                    self.completeSampling()
+                }
+                return
+            }
             let sampleTime = DispatchTime.now()
             let ticks = Self.readCPUTicks()
             let vm = Self.readVMStatistics()
@@ -207,7 +221,6 @@ final class SystemMonitor {
                 appState = result.state
             }
             Task { @MainActor in
-                self.isSampling = false
                 let stale = !self.isRunning || taskGeneration != self.generation
                 if stale {
                     self.staleSampleDiscardCount &+= 1
@@ -218,11 +231,16 @@ final class SystemMonitor {
                     self.sampleCompletionCount &+= 1
                     self.apply(ticks: ticks, prior: priorTicks, priorAt: priorTicksAt, sampleTime: sampleTime, vm: vm, disk: disk, diskAttempted: doDisk, apps: apps, appState: appState, wantApps: wantApps)
                 }
-                if self.pendingImmediate, self.isRunning {
-                    self.pendingImmediate = false
-                    self.tick()
-                }
+                self.completeSampling()
             }
+        }
+    }
+
+    private func completeSampling() {
+        isSampling = false
+        if pendingImmediate, isRunning {
+            pendingImmediate = false
+            tick()
         }
     }
 

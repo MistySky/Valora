@@ -13,6 +13,7 @@ struct SettingsView: View {
     @Environment(\.controlActiveState) private var active
     @Environment(\.colorScheme) private var colorScheme
     @State private var notice: String? = nil
+    @State private var displays = LockDisplayPolicy.availableDisplays()
     private var page: SettingsPage { navigation.page }
 
     init(model: AppModel, settings: RevivalSettings, navigation: SettingsNavigation,
@@ -99,7 +100,13 @@ struct SettingsView: View {
             .onChange(of: permissions.message) { _, message in
                 if let message { notice = message }
             }
-            .onAppear { normalizePermissionPreferences() }
+            .onAppear {
+                displays = LockDisplayPolicy.availableDisplays()
+                normalizePermissionPreferences()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                displays = LockDisplayPolicy.availableDisplays()
+            }
     }
 
     /// Correct only Valora's own persisted preferences when the corresponding
@@ -190,8 +197,8 @@ struct SettingsView: View {
             .accessibilityLabel(item.displayTitle).accessibilityAddTraits(page == item ? [.isSelected] : [])
     }
 
-    private func toggle(_ title: String, _ key: String, _ initial: Bool = false, symbol: String? = nil, info: String? = nil) -> some View {
-        SettingsToggleRow(title: title, value: draft.binding(key, initial), symbol: symbol, info: info)
+    private func toggle(_ title: String, _ key: String, _ initial: Bool = false, symbol: String? = nil) -> some View {
+        SettingsToggleRow(title: title, value: draft.binding(key, initial), symbol: symbol)
     }
 
     private func slider(_ title: String, _ key: String, _ initial: Double, _ range: ClosedRange<Double>,
@@ -218,7 +225,7 @@ struct SettingsView: View {
         }
     }
 
-    private var general: some View {
+    @ViewBuilder private var general: some View {
         SettingsCard {
             SettingsToggleRow(title: "Launch at login",
                               value: loginBinding,
@@ -226,14 +233,28 @@ struct SettingsView: View {
             SettingsToggleRow(title: "显示菜单栏图标",
                               value: draft.binding("showApplicationMenuBarIcon", true))
         }
-    }
-
-    private var musicDisplaySettings: some View {
         SettingsCard {
-            SettingsToggleRow(title: "Force simulated notch", value: $settings.forceSimulatedNotch); SettingsRule()
-            DisplaySetting(value: draft.binding("showOnDisplay", "Main display"), forLock: false)
-            SettingsRule()
-            SettingsToggleRow(title: "Expand on hover", value: $settings.hoverEnabled, info: "Expand the current activity when the pointer rests on the notch.")
+            let stored = draft.value("showOnDisplay", SettingsDisplayCatalog.builtIn)
+            let target = SettingsDisplayCatalog.target(stored, in: displays)
+            let choices = SettingsDisplayCatalog.menuChoices(for: displays)
+            if let target {
+                let selected = SettingsDisplayCatalog.key(for: target)
+                let binding = Binding(get: { selected }, set: { draft.binding("showOnDisplay", selected).wrappedValue = $0 })
+                HStack {
+                    Text("显示于")
+                    Spacer()
+                    Image(systemName: SettingsDisplayCatalog.symbol(for: selected))
+                    SettingsNativeMenu(value: binding, options: choices.map(\.key)) { key in
+                        choices.first { $0.key == key }?.title ?? key
+                    }
+                }.font(.system(size: 13.5)).padding(.horizontal, 12).frame(height: 41)
+                SettingsRule()
+                if !LockDisplayPolicy.geometry(for: target).hasPhysicalNotch {
+                    SettingsToggleRow(title: "Force simulated notch", value: $settings.forceSimulatedNotch)
+                    SettingsRule()
+                }
+            }
+            SettingsToggleRow(title: "Expand on hover", value: $settings.hoverEnabled)
             if settings.hoverEnabled {
                 SettingsRule()
                 slider("Hover delay", "hoverDelay", 0, 0...1, unit: "s", decimals: 2, step: 0.05, ticks: 5)
@@ -244,8 +265,6 @@ struct SettingsView: View {
     @ViewBuilder private var lockScreen: some View {
         SettingsCard {
             toggle("Enable Lock Screen", "enableLockScreen", true); SettingsRule()
-            DisplaySetting(value: draft.binding(LockMusicPreferences.displayKey, LockMusicPreferences.automaticDisplay), forLock: true)
-            SettingsRule()
             toggle("Play sound on lock", "playSoundOnLock", false); SettingsRule()
             toggle("Play sound on unlock", "playSoundOnUnlock", true)
         }
@@ -258,7 +277,6 @@ struct SettingsView: View {
         SettingsCard {
             SettingsToggleRow(title: "Connectivity", value: bluetoothBinding,
                               symbol: "headphones", blocked: permissions.bluetoothBlocked)
-            // Appearance is automatic; no 3D/Symbols tile is exposed.
         }
     }
 
@@ -266,8 +284,7 @@ struct SettingsView: View {
         SettingsCard {
             SettingsToggleRow(title: "Calendar", value: calendarBinding,
                               symbol: "calendar.badge.clock",
-                              blocked: permissions.calendarBlocked,
-                              info: "允许读取日历中的节假日与休班；基础日期、农历和节气不需要此授权。")
+                              blocked: permissions.calendarBlocked)
         }
     }
 
@@ -275,13 +292,10 @@ struct SettingsView: View {
         SettingsCard {
             SettingsToggleRow(title: "系统监控",
                               value: draft.binding("enableSystemMonitor", true),
-                              symbol: "chart.bar.xaxis",
-                              info: "开启后采样 CPU、内存和进程；关闭会停止采样并移除入口。")
+                              symbol: "chart.bar.xaxis")
         }
     }
 
-    /// One switch only: it starts/stops the read-only quota refresh. No brand
-    /// asset, no explanation block, no extra options.
     private var codexUsagePage: some View {
         SettingsCard {
             toggle("Codex Usage", "enableCodexUsage")
@@ -294,23 +308,15 @@ struct SettingsView: View {
             choices("progressStyle", "Monochrome", [("Monochrome", ""), ("Colored", ""), ("Gradient", "")], style: "progress", height: 36)
         }
         lyricsSettings
-        musicDisplaySettings
     }
 
-    /// A sibling card, not a new sidebar page. Sub-options are mounted only
-    /// while the master lyric switch is on; their stored values survive off/on.
     private var lyricsSettings: some View {
         SettingsCard {
-            toggle("Lyrics", "showLyrics")
-            if draft.value("showLyrics", false) {
-                SettingsRule()
-                toggle("Inline lyrics", "inlineLyrics")
-                SettingsRule()
-                toggle("Lock screen lyrics", "lockScreenLyrics")
-            }
+            toggle("刘海屏歌词", "showLyrics")
+            SettingsRule()
+            toggle("Lock screen lyrics", "lockScreenLyrics")
         }
     }
-
 
     private var aboutPage: some View {
         SettingsCard {
@@ -326,38 +332,6 @@ struct SettingsView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }.padding(.horizontal, 12).padding(.vertical, 12)
-        }
-    }
-}
-
-private struct DisplaySetting: View {
-    @Binding var value: String
-    @StateObject private var menu: SettingsDisplayMenu
-
-    init(value: Binding<String>, forLock: Bool) {
-        _value = value
-        _menu = StateObject(wrappedValue: SettingsDisplayMenu(forLock: forLock, selection: value.wrappedValue,
-                                                             displays: LockDisplayPolicy.availableDisplays()))
-    }
-
-    private var selection: Binding<String> {
-        Binding(get: { menu.displayedSelection(value) }, set: { value = $0 })
-    }
-
-    var body: some View {
-        HStack {
-            Text(SettingsText.localized("Display on"))
-            Spacer()
-            Image(systemName: SettingsDisplayCatalog.symbol(for: selection.wrappedValue))
-                .contentTransition(.symbolEffect(.replace))
-                .padding(.trailing, 4)
-            SettingsNativeMenu(value: selection, options: menu.choices.map(\.key)) { key in
-                menu.choices.first { $0.key == key }?.title ?? (key.hasPrefix("display:") ? "所选显示器（离线）" : SettingsText.localized(key))
-            }
-        }
-        .font(.system(size: 13.5)).padding(.horizontal, 12).frame(height: 41)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            menu.refresh(selection: value, displays: LockDisplayPolicy.availableDisplays())
         }
     }
 }

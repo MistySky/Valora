@@ -124,7 +124,8 @@ licenses_source = ROOT / 'Resources/Licenses'
 if licenses_source.is_dir():
     shutil.copytree(licenses_source, resources / 'Licenses')
 
-# The target currently has no SwiftPM resources. Do not copy any stale
+shutil.copy2(ROOT / 'Sources/Valora/Resources/Notch/ChatGPTMark.png', resources / 'ChatGPTMark.png')
+# Resources are installed directly in the app bundle. Do not copy any stale
 # resource bundle left over from an earlier build.
 adapter = resources / 'MediaRemote'
 adapter.mkdir()

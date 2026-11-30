@@ -57,8 +57,8 @@ struct SettingsSidebarGroup: Identifiable {
 enum SettingsSidebar {
     static let groups: [SettingsSidebarGroup] = [
         SettingsSidebarGroup(title: nil, pages: [.general]),
-        SettingsSidebarGroup(title: "刘海屏", pages: [.nowPlaying, .lockScreen, .connectivity]),
-        SettingsSidebarGroup(title: "菜单栏", pages: [.calendar, .systemMonitor, .codexUsage]),
+        SettingsSidebarGroup(title: "刘海屏", pages: [.nowPlaying, .lockScreen, .connectivity, .codexUsage]),
+        SettingsSidebarGroup(title: "菜单栏", pages: [.calendar, .systemMonitor]),
         SettingsSidebarGroup(title: "Valora", pages: [.about])
     ]
     static var orderedPages: [SettingsPage] { groups.flatMap(\.pages) }
@@ -92,6 +92,16 @@ final class SettingsDraft: ObservableObject {
         Binding(get: { self.value(key, fallback) }, set: {
             self.store($0, forKey: key, notification: Notification.Name("ValoraSettingsDraftChanged"))
         })
+    }
+
+    func reconcileDisplaySelection(in displays: [DisplayDescriptor]) {
+        let saved = snapshot["showOnDisplay"] as? String
+        let previous = saved ?? snapshot["lockScreenDisplay"] as? String
+        guard let display = SettingsDisplayCatalog.target(previous, in: displays) else { return }
+        let key = SettingsDisplayCatalog.key(for: display)
+        if key != saved {
+            binding("showOnDisplay", key).wrappedValue = key
+        }
     }
 
     var lockGlassIntensity: Binding<Double> {

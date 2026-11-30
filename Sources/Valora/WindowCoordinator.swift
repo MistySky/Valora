@@ -374,7 +374,7 @@ final class WindowCoordinator {
 
     private func musicVisibilityChanged() {
         model.presenter.musicVisibilityChanged()
-        if !model.settings.nowPlayingEnabled {
+        if !model.settings.nowPlayingEnabled && !model.expandedShowsMonitor {
             model.presenter.resetForScreenChange()
         }
         updateVisibility()
@@ -1031,6 +1031,7 @@ final class WindowCoordinator {
 
     private func scheduleHover(_ record: ScreenPanel) {
         cancelPendingHover(record)
+        guard model.settings.hoverEnabled else { return }
         // Keep the generation counter and increment on every scheduled hover;
         // pending work is invalidated by cancelPendingHover above.
         record.hoverGeneration += 1
@@ -1041,7 +1042,7 @@ final class WindowCoordinator {
                       !self.model.expanded, !self.model.pointerInteractionActive,
                       !self.model.isSessionLocked else { return }
                 record.pendingHover = nil
-                self.model.presenter.expand()
+                self.model.presenter.expandOnHover()
                 self.updateVisibility()
             }
         }
@@ -1082,6 +1083,9 @@ final class WindowCoordinator {
         panels.filter { $0 !== active }.map { ($0.panel.contentView, $0.panel.frame, $0.panel.isVisible, $0.id) }
     }
 
+    #if VALORA_DEVELOPMENT
+    var hasPendingHoverExpansion: Bool { panels.contains { $0.pendingHover != nil } }
+    #endif
     var verificationPanelCount: Int { panels.count }
     var verificationActiveScreenID: String? { active?.id }
     var currentNotchDisplayFrame: CGRect? { active?.display.frame }

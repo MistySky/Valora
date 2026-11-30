@@ -35,6 +35,27 @@ final class IndependentConnectivityLifecycleTests: XCTestCase {
         controller.stop()
     }
 
+    func testDefaultOffAndClosingBeforeQueuedReadNeverCallSource() async {
+        let suite = "valora.device-queued-read.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = RevivalSettings(defaults: defaults)
+        let model = AppModel(settings: settings)
+        let source = IndependentCountingDevices()
+        let controller = ConnectivityController(model, source: source, sound: IndependentSilentDeviceSound())
+        controller.start(polling: false)
+        XCTAssertFalse(settings.bluetoothEnabled)
+        controller.refresh()
+        settings.bluetoothEnabled = true
+        controller.refresh()
+        settings.bluetoothEnabled = false
+        for _ in 0..<30 { await Task.yield() }
+        let calls = await source.calls
+        XCTAssertEqual(calls, 0)
+        XCTAssertTrue(model.devices.isEmpty)
+        controller.stop()
+    }
+
     func testStoppedControllerRejectsRefresh() async {
         let suite = "com.wangqing.valora.independent-connect-stop.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

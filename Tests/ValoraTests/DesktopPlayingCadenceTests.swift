@@ -136,6 +136,29 @@ final class DesktopPlayingCadenceTests: XCTestCase {
         }
     }
 
+    func testExpandedMonitorUsesCollapsedCadenceUntilPlayerReopens() {
+        let (model, controller, scheduler, suite) = make()
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        withExtendedLifetime(model) {
+            controller.start()
+            defer { controller.stop() }
+            var count = 0
+            let token = model.progress.$snapshot.dropFirst().sink { _ in count += 1 }
+            defer { token.cancel() }
+            model.expandedShowsMonitor = true
+            _ = model.presentation.begin(expanding: true)
+            XCTAssertEqual(count, 0)
+            for _ in 0..<4 { scheduler.fire() }
+            XCTAssertEqual(count, 1)
+            model.presenter.collapse()
+            model.presenter.expand()
+            XCTAssertFalse(model.expandedShowsMonitor)
+            XCTAssertEqual(count, 2, "Reopening the player immediately refreshes its anchor")
+            for _ in 0..<4 { scheduler.fire() }
+            XCTAssertEqual(count, 6)
+        }
+    }
+
     func testCollapsingReturnsToOneHertzWithoutStalling() {
         let (model, controller, scheduler, suite) = make()
         defer { UserDefaults().removePersistentDomain(forName: suite) }

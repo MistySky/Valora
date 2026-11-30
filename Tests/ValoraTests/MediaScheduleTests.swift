@@ -57,6 +57,35 @@ final class MediaScheduleTests: XCTestCase {
         }
     }
 
+    func testOutputSamplingAndPendingVolumeWriteFollowTheMusicSwitch() async throws {
+        let suite = "valora.music-output-sampling.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "enableNowPlaying")
+        let model = AppModel(settings: RevivalSettings(defaults: defaults))
+        var reads = 0, writes = 0
+        let audio = AudioOutputController(model, volumeWriter: { _, _ in writes += 1; return true }, readOutput: {
+            reads += 1
+            return ["uid": "fixture", "volume": 0.5, "canSetVolume": true]
+        })
+        audio.start()
+        defer { audio.stop() }
+        XCTAssertEqual(reads, 0)
+        model.settings.nowPlayingEnabled = true
+        XCTAssertEqual(reads, 1)
+        audio.start()
+        XCTAssertEqual(reads, 1)
+        audio.setVolume(0.4, expectedUID: "fixture")
+        model.settings.nowPlayingEnabled = false
+        audio.refresh()
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertEqual(reads, 1, "The periodic and delayed CoreAudio reads have stopped")
+        XCTAssertEqual(writes, 0, "An outstanding slider write does not outlive its feature")
+        model.settings.nowPlayingEnabled = true
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(model.output.volume, 0.5, "Re-enabling reads the current device")
+    }
+
     func testEnablingStartsExactlyOneTickAndDisablingCancelsIt() {
         let (model, settings, controller, scheduler, system, suite) = make(enabled: false)
         defer { UserDefaults().removePersistentDomain(forName: suite) }

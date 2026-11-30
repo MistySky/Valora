@@ -12,8 +12,8 @@ struct MusicPlayerContent:View {
     var translucent=false
     /// Lock-card ink palette; only consulted when `translucent` is set.
     var palette: LockCardPalette? = nil
-    @State private var outputHovered=false
     @Binding var showsVolume:Bool
+    var onShowMonitor: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     private var displayArtist:String { model.artist.replacingOccurrences(of:" - Topic",with:"").trimmingCharacters(in:.whitespacesAndNewlines) }
     var body:some View {
@@ -42,27 +42,54 @@ struct MusicPlayerContent:View {
                     MediaButton(symbol:model.playing ? "pause.fill":"play.fill",label:model.playing ? "暂停":"播放",size:23){model.media.command(2)}.disabled(!model.previewMode && !model.mediaCanControl)
                     MediaButton(symbol:"forward.fill",label:"下一首",size:23){model.media.command(4)}.disabled(!model.previewMode && !model.mediaCanSkip)
                   }.frame(maxWidth:.infinity)
-                  Button {
+                  PlayerAccessoryButton(symbol: model.output.symbol, selected: showsVolume,
+                                        ink: translucent ? (palette?.secondary ?? Color.white.opacity(0.7)) : .gray) {
                       model.audio.refresh()
                       withAnimation(reducedMotion ? .easeOut(duration:0.12) : .spring(duration:0.45,bounce:0.1)) {
                           showsVolume.toggle()
                       }
-                  } label: {
-                      Image(systemName:model.output.symbol).font(.system(size:18,weight:.medium)).imageScale(.medium)
-                          .frame(width:20,height:20)
-                          .contentTransition(.symbolEffect(.replace))
-                          .foregroundStyle(translucent ? (palette?.secondary ?? Color.white.opacity(0.7)):.gray).frame(width:46,height:44)
-                          .background(showsVolume || outputHovered ? Color.white.opacity(0.1) : .clear,in:RoundedRectangle(cornerRadius:16))
-                  }.buttonStyle(.plain)
-                      .onHover { outputHovered=$0 }
+                  }
                       .accessibilityLabel("音频输出："+(model.output.name.isEmpty ? "不可用":model.output.name))
                       .accessibilityValue(showsVolume ? "音量已展开":"音量已收起")
                       .help("显示或隐藏音量控制")
+                }
+                .overlay(alignment: .leading) {
+                    if let onShowMonitor {
+                        PlayerAccessoryButton(symbol: SettingsPage.systemMonitor.symbol, action: onShowMonitor)
+                            .accessibilityLabel("查看监控")
+                            .help("查看监控")
+                    }
                 }
                 if showsVolume {
                     OutputVolumeView(model:model).padding(.horizontal,8).frame(height:24)
                         .transition(.opacity.combined(with:.offset(y:-6)))
                 }
         }
+    }
+}
+
+/// Matches the two buttons flanking the centered playback controls.
+private struct PlayerAccessoryButton: View {
+    let symbol: String
+    var selected = false
+    var ink = Color.gray
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .medium))
+                .imageScale(.medium)
+                .frame(width: 20, height: 20)
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(ink)
+                .frame(width: 46, height: 44)
+                .background(selected || hovered ? Color.white.opacity(0.1) : .clear,
+                            in: RoundedRectangle(cornerRadius: 16))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }

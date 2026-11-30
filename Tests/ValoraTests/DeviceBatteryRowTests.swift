@@ -1,5 +1,3 @@
-import AppKit
-import SwiftUI
 import XCTest
 @testable import Valora
 
@@ -26,65 +24,23 @@ final class DeviceBatteryRowTests: XCTestCase {
                     caseBattery: caseBattery)
     }
 
-    func testEqualEarbudsCollapseToOneValue() {
-        let row = DeviceBatteryRow.data(devices: [device()], enabled: true)
-        XCTAssertEqual(row?.name, "AirPods 3")
-        XCTAssertEqual(row?.ears, "全部85%")
-        XCTAssertEqual(row?.caseText, "盒--%")
-    }
-
-    func testDifferentSidesAreShownSeparately() {
-        let row = DeviceBatteryRow.data(devices: [device(left: 85, right: 78)], enabled: true)
-        XCTAssertEqual(row?.ears, "左85% 右78%")
-        XCTAssertEqual(row?.caseText, "盒--%")
-    }
-
-    func testAirPodsMaxUsesSharedSingleReadingInBothColumns() {
-        let max = device("AirPods Max", left: 50, right: 60, single: 85,
-                         isAirPods: true, modelUID: "200a")
-        let row = DeviceBatteryRow.data(devices: [max], enabled: true)
-        XCTAssertEqual(row?.ears, "全部85%")
-        XCTAssertEqual(row?.caseText, "盒--%")
-        XCTAssertTrue(row?.accessibility.contains("整机共享读数") == true)
-        let unknown = device("AirPods Max", left: nil, right: nil, single: nil,
-                             isAirPods: true, modelUID: "200a")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [unknown], enabled: true)?.ears,
-                       "全部--%")
-    }
-
-    func testZeroIsValidAndMissingOrOutOfRangeIsDash() {
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(left: 0, right: 0)], enabled: true)?.ears,
-                       "全部0%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(left: nil, right: nil)], enabled: true)?.ears,
-                       "左--% 右--%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(left: -1, right: 101)], enabled: true)?.ears,
-                       "左--% 右--%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(left: 70, right: 900)], enabled: true)?.ears,
-                       "左70% 右--%")
-    }
-
     func testOnlyRecognizedAirPodsQualify() {
         let mxMaster = device("MX Master 3S", left: nil, right: nil, single: 80,
                               active: true, isAirPods: false, modelUID: "", id: "mx")
-        XCTAssertNil(DeviceBatteryRow.data(devices: [mxMaster], enabled: true),
+        XCTAssertNil(DeviceBatteryRow.connectedHeadphones([mxMaster]),
                      "a generic battery reading must not be treated as headphones")
         let keyboard = device("Magic Keyboard", left: 80, right: nil, active: true,
                               isAirPods: false, modelUID: "", id: "keyboard")
-        XCTAssertNil(DeviceBatteryRow.data(devices: [keyboard], enabled: true))
+        XCTAssertNil(DeviceBatteryRow.connectedHeadphones([keyboard]))
     }
 
     func testSelectionPrefersActiveAirPods() {
         let inactive = device("AirPods", left: 40, right: 40, active: false, id: "inactive")
         let active = device("AirPods Pro", left: 85, right: 78, active: true, id: "active")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [inactive, active], enabled: true)?.deviceID,
+        XCTAssertEqual(DeviceBatteryRow.connectedHeadphones([inactive, active])?.id,
                        "active")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [inactive], enabled: true)?.deviceID,
+        XCTAssertEqual(DeviceBatteryRow.connectedHeadphones([inactive])?.id,
                        "inactive")
-    }
-
-    func testDisabledSwitchOrEmptyDevicesHidesRow() {
-        XCTAssertNil(DeviceBatteryRow.data(devices: [device()], enabled: false))
-        XCTAssertNil(DeviceBatteryRow.data(devices: [], enabled: true))
     }
 
     func testLateSnapshotWithoutDeviceRemovesRow() {
@@ -97,126 +53,13 @@ final class DeviceBatteryRowTests: XCTestCase {
         let model = AppModel(settings: settings)
         let controller = ConnectivityController(model, source: EmptySource(), sound: SilentSound())
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device()], output: "AirPods"))
-        XCTAssertNotNil(DeviceBatteryRow.data(devices: model.devices, enabled: true))
+        XCTAssertNotNil(model.expandedMonitorDevice)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [], output: ""))
-        XCTAssertNil(DeviceBatteryRow.data(devices: model.devices, enabled: true),
+        XCTAssertNil(model.expandedMonitorDevice,
                      "a late/empty snapshot must remove the stale battery row")
         controller.stop()
     }
 
-    func testAccessibilityIncludesModelAndValues() {
-        let row = DeviceBatteryRow.data(devices: [device()], enabled: true)
-        XCTAssertTrue(row?.accessibility.contains("AirPods 3") == true)
-        XCTAssertTrue(row?.accessibility.contains("全部电量85%") == true)
-        XCTAssertTrue(row?.accessibility.contains("盒电量不可用") == true)
-    }
-}
-
-@MainActor
-final class DeviceBatteryRowLayoutTests: XCTestCase {
-    func testSharedPanelWidthAndDeviceRowHeight() {
-        let suite = "com.wangqing.valora.device-layout.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = RevivalSettings(defaults: defaults)
-        settings.bluetoothEnabled = true
-        let model = AppModel(settings: settings)
-        model.devices = [AudioDevice(id: "airpods",
-                                     name: "AirPods Pro With A Very Long Model Name That Must Truncate",
-                                     left: 85, right: 78, single: nil, active: true,
-                                     isAirPods: true, modelUID: "2014 4c")]
-        let calendar = CalmonCalendarModel(provider: HolidayProvider.nonReading(),
-                                           readGate: { true }, preview: true)
-        let visibility = MenuBarPanelVisibility()
-        let monitor = SystemMonitor()
-        monitor.verificationApply(snapshot: SystemMonitor.Snapshot(
-            memory: .init(total: 32 * 1_073_741_824, used: 20 * 1_073_741_824),
-            uptime: "已运行 2 天"))
-        let withDevice = CalendarMonitorSharedView(
-            monitor: monitor, calendar: calendar, codex: nil,
-            appModel: model, settings: settings, visibility: visibility,
-            maxHeight: 700, onClose: {})
-        let host = NSHostingView(rootView: withDevice)
-        host.layoutSubtreeIfNeeded()
-        XCTAssertLessThanOrEqual(host.fittingSize.width, 400.5,
-                                 "device line must not widen the 400pt shared panel")
-
-        let emptyModel = AppModel(settings: settings)
-        let withoutDevice = CalendarMonitorSharedView(
-            monitor: monitor, calendar: calendar, codex: nil,
-            appModel: emptyModel, settings: settings, visibility: visibility,
-            maxHeight: 700, onClose: {})
-        let emptyHost = NSHostingView(rootView: withoutDevice)
-        emptyHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(host.fittingSize.height, emptyHost.fittingSize.height + 8,
-                             "connected AirPods fixture must add the device row")
-    }
-
-    func testDeviceLineHiddenWhenConnectivitySwitchIsOff() {
-        let suite = "com.wangqing.valora.device-layout-off.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = RevivalSettings(defaults: defaults)
-        settings.bluetoothEnabled = false
-        let model = AppModel(settings: settings)
-        model.devices = [AudioDevice(id: "airpods", name: "AirPods 3", left: 85, right: 85,
-                                     single: nil, active: true, isAirPods: true,
-                                     modelUID: "2013 4c")]
-        let calendar = CalmonCalendarModel(provider: HolidayProvider.nonReading(),
-                                           readGate: { true }, preview: true)
-        let view = CalendarMonitorSharedView(
-            monitor: SystemMonitor(), calendar: calendar, codex: nil,
-            appModel: model, settings: settings, visibility: MenuBarPanelVisibility(),
-            maxHeight: 700, onClose: {})
-        let host = NSHostingView(rootView: view)
-        host.layoutSubtreeIfNeeded()
-        let withOffModel = AppModel(settings: settings)
-        let withoutView = CalendarMonitorSharedView(
-            monitor: SystemMonitor(), calendar: calendar, codex: nil,
-            appModel: withOffModel, settings: settings, visibility: MenuBarPanelVisibility(),
-            maxHeight: 700, onClose: {})
-        let emptyHost = NSHostingView(rootView: withoutView)
-        emptyHost.layoutSubtreeIfNeeded()
-        XCTAssertEqual(host.fittingSize.height, emptyHost.fittingSize.height, accuracy: 1,
-                       "connectivity switch off must hide the whole device line")
-    }
-}
-
-@MainActor
-final class DeviceBatteryRowCombinationLayoutTests: XCTestCase {
-    func testStatsAndCodexCombinationsKeepDeviceRowInside400Points() {
-        let row = DeviceBatteryRowData(deviceID: "airpods", name: "AirPods 3",
-                                       ears: "全部85%", caseText: "盒--%",
-                                       accessibility: "AirPods 3")
-        let snapshot = SystemMonitor.Snapshot(
-            memory: .init(total: 32 * 1_073_741_824, used: 20 * 1_073_741_824),
-            uptime: "已运行 2 天")
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let codex = CodexUsageSnapshot(
-            status: .ready,
-            fiveHour: CodexQuotaWindow(usedPercent: 21, resetsAt: now.addingTimeInterval(3600)),
-            week: CodexQuotaWindow(usedPercent: 3, resetsAt: now.addingTimeInterval(86_400)),
-            resetAvailableCount: 2, resetCredits: [], observedAt: now, message: nil)
-        for showsStats in [true, false] {
-            for codexValue in [nil, codex] as [CodexUsageSnapshot?] {
-                let withDevice = MonitorSummaryCard(snapshot: snapshot, codex: codexValue,
-                                                    device: row, showsStats: showsStats)
-                let host = NSHostingView(rootView: withDevice)
-                host.layoutSubtreeIfNeeded()
-                XCTAssertLessThanOrEqual(host.fittingSize.width, 400.5,
-                                         "stats=\(showsStats) codex=\(codexValue != nil) overflow")
-
-                let withoutDevice = MonitorSummaryCard(snapshot: snapshot, codex: codexValue,
-                                                       device: nil, showsStats: showsStats)
-                let emptyHost = NSHostingView(rootView: withoutDevice)
-                emptyHost.layoutSubtreeIfNeeded()
-                XCTAssertGreaterThan(host.fittingSize.height, emptyHost.fittingSize.height + 8,
-                                     "device row missing for stats=\(showsStats) codex=\(codexValue != nil)")
-            }
-        }
-    }
 }
 
 @MainActor
@@ -231,26 +74,11 @@ final class DeviceBatteryCaseAndNameTests: XCTestCase {
     }
 
     func testCaseBatteryRules() {
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(caseBattery: 62)], enabled: true)?.caseText,
-                       "盒62%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(caseBattery: 0)], enabled: true)?.caseText,
-                       "盒0%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(caseBattery: 100)], enabled: true)?.caseText,
-                       "盒100%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(caseBattery: 101)], enabled: true)?.caseText,
-                       "盒--%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device(caseBattery: -1)], enabled: true)?.caseText,
-                       "盒--%")
-        XCTAssertEqual(DeviceBatteryRow.data(devices: [device()], enabled: true)?.caseText,
-                       "盒--%")
-    }
-
-    func testMaxNeverPromotesSingleIntoCase() {
-        let max = device("AirPods Max", left: nil, right: nil, single: 85,
-                         caseBattery: 80, modelUID: "200a")
-        let row = DeviceBatteryRow.data(devices: [max], enabled: true)
-        XCTAssertEqual(row?.ears, "全部85%")
-        XCTAssertEqual(row?.caseText, "盒--%")
+        XCTAssertEqual(device(caseBattery: 62).nonzeroCaseBattery, 62)
+        XCTAssertEqual(device(caseBattery: 100).nonzeroCaseBattery, 100)
+        for invalid: Int? in [0, 101, -1, nil] {
+            XCTAssertNil(device(caseBattery: invalid).nonzeroCaseBattery)
+        }
     }
 
     func testGenerationNamesAndRealNameFallback() {
@@ -262,13 +90,11 @@ final class DeviceBatteryCaseAndNameTests: XCTestCase {
             ("201f 4c", "AirPods Max 2")
         ]
         for (modelUID, expected) in cases {
-            let row = DeviceBatteryRow.data(devices: [device("Raw Bluetooth Name",
-                                                             modelUID: modelUID)], enabled: true)
-            XCTAssertEqual(row?.name, expected, modelUID)
+            XCTAssertEqual(device(modelUID: modelUID).airPodsModel?.displayName, expected, modelUID)
         }
-        let custom = DeviceBatteryRow.data(devices: [device("My AirPods",
-                                                            modelUID: "unknown-token")], enabled: true)
-        XCTAssertEqual(custom?.name, "My AirPods", "unknown model keeps the real Bluetooth name")
+        let custom = device("My AirPods", modelUID: "unknown-token")
+        XCTAssertNil(custom.airPodsModel)
+        XCTAssertEqual(custom.name, "My AirPods")
     }
 
     func testNativeSourceParsesCaseFieldAndRejectsInvalidValues() {
@@ -305,9 +131,9 @@ final class DeviceBatteryCaseAndNameTests: XCTestCase {
         let controller = ConnectivityController(model, source: Empty(), sound: Silent())
         controller.verificationApply(ConnectedAudioSnapshot(
             devices: [device(caseBattery: 62)], output: "AirPods"))
-        XCTAssertEqual(DeviceBatteryRow.data(devices: model.devices, enabled: true)?.caseText, "盒62%")
+        XCTAssertEqual(model.expandedMonitorDevice?.nonzeroCaseBattery, 62)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [], output: ""))
-        XCTAssertNil(DeviceBatteryRow.data(devices: model.devices, enabled: true))
+        XCTAssertNil(model.expandedMonitorDevice)
         controller.stop()
     }
 }
@@ -328,10 +154,10 @@ final class DeviceBatteryProductIDTests: XCTestCase {
         ]))
         XCTAssertEqual(parsed?.airPodsModel, .airPods3)
         XCTAssertTrue(parsed?.isAirPods == true)
-        let display = parsed.flatMap { DeviceBatteryRow.data(devices: [$0], enabled: true) }
-        XCTAssertEqual(display?.name, "AirPods 3")
-        XCTAssertEqual(display?.ears, "左85% 右78%")
-        XCTAssertEqual(display?.caseText, "盒62%")
+        XCTAssertEqual(parsed?.airPodsModel?.displayName, "AirPods 3")
+        XCTAssertEqual(parsed?.left, 85)
+        XCTAssertEqual(parsed?.right, 78)
+        XCTAssertEqual(parsed?.nonzeroCaseBattery, 62)
     }
 
     func testSpecificProductIDBeatsGenericCoreAudio2002() {
@@ -347,8 +173,7 @@ final class DeviceBatteryProductIDTests: XCTestCase {
             "productID": 0x2002, "vendorID": 0x004C, "modelUID": "2013 4c"
         ]))
         XCTAssertEqual(parsed?.airPodsModel, .airPods)
-        XCTAssertEqual(parsed.flatMap { DeviceBatteryRow.data(devices: [$0], enabled: true) }?.name,
-                       "AirPods")
+        XCTAssertEqual(parsed?.airPodsModel?.displayName, "AirPods")
     }
 
     func testNonAppleVendorDoesNotMapProductID() {
@@ -356,8 +181,7 @@ final class DeviceBatteryProductIDTests: XCTestCase {
             "productID": 0x2013, "vendorID": 0x1234, "modelUID": "", "airpods": true
         ]))
         XCTAssertNil(parsed?.airPodsModel)
-        let display = parsed.flatMap { DeviceBatteryRow.data(devices: [$0], enabled: true) }
-        XCTAssertEqual(display?.name, "Custom AirPods", "unknown model keeps the real Bluetooth name")
+        XCTAssertEqual(parsed?.name, "Custom AirPods", "unknown model keeps the real Bluetooth name")
     }
 
     func testInactiveAirPodsIsSelectedWhileSpeakerIsCurrentOutput() {
@@ -367,9 +191,9 @@ final class DeviceBatteryProductIDTests: XCTestCase {
                                   single: nil, active: false, isAirPods: true,
                                   modelUID: "", caseBattery: 62,
                                   productID: 0x2013, vendorID: 0x004C)
-        let display = DeviceBatteryRow.data(devices: [speaker, airpods], enabled: true)
-        XCTAssertEqual(display?.deviceID, "airpods")
-        XCTAssertEqual(display?.name, "AirPods 3")
+        let display = DeviceBatteryRow.connectedHeadphones([speaker, airpods])
+        XCTAssertEqual(display?.id, "airpods")
+        XCTAssertEqual(display?.airPodsModel?.displayName, "AirPods 3")
     }
 
     func testUnknownProductIDFallsBackToRealDeviceName() {
@@ -378,8 +202,7 @@ final class DeviceBatteryProductIDTests: XCTestCase {
             "name": "My AirPods"
         ]))
         XCTAssertNil(parsed?.airPodsModel)
-        XCTAssertEqual(parsed.flatMap { DeviceBatteryRow.data(devices: [$0], enabled: true) }?.name,
-                       "My AirPods")
+        XCTAssertEqual(parsed?.name, "My AirPods")
     }
 }
 
@@ -392,7 +215,69 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
         }
     }
 
-    func testTransientMissingProductIDKeepsModelButNotBattery() {
+    private func connectedPair(_ id: String, caseBattery: Int?) -> ConnectedAudioSnapshot {
+        let device = AudioDevice(id: id, name: "AirPods", left: nil, right: nil, single: nil,
+                                 active: false, isAirPods: true, modelUID: "2013 4c",
+                                 caseBattery: caseBattery)
+        return ConnectedAudioSnapshot(devices: [device], output: "Speaker")
+    }
+
+    func testRecreatedControllerRestoresLastNonzeroCaseForTheSameStablePair() {
+        let suite = "com.wangqing.valora.case-relaunch.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pair = "001122334455"
+        let fallback = "AirPods\u{0}2013 4c"
+        do {
+            let model = AppModel(settings: RevivalSettings(defaults: UserDefaults(suiteName: suite)!))
+            model.settings.bluetoothEnabled = true
+            let controller = ConnectivityController(model, source: Empty(), sound: Silent())
+            controller.start(polling: false)
+            controller.verificationApply(connectedPair(pair, caseBattery: 72))
+            controller.verificationApply(connectedPair(pair, caseBattery: 63))
+            for missing: Int? in [0, nil, 101, -1] {
+                controller.verificationApply(connectedPair(pair, caseBattery: missing))
+                XCTAssertEqual(model.devices.first?.nonzeroCaseBattery, 63)
+            }
+            controller.verificationApply(connectedPair(fallback, caseBattery: 88))
+            controller.stop()
+        }
+
+        let model = AppModel(settings: RevivalSettings(defaults: UserDefaults(suiteName: suite)!))
+        let controller = ConnectivityController(model, source: Empty(), sound: Silent())
+        controller.start(polling: false)
+        defer { controller.stop() }
+        XCTAssertTrue(model.devices.isEmpty)
+        controller.verificationApply(connectedPair("aabbccddeeff", caseBattery: 0))
+        XCTAssertNil(model.devices.first?.nonzeroCaseBattery)
+        controller.verificationApply(connectedPair(fallback, caseBattery: nil))
+        XCTAssertNil(model.devices.first?.nonzeroCaseBattery, "A shared name/model fallback cannot identify a pair")
+        controller.verificationApply(connectedPair(pair, caseBattery: 0))
+        XCTAssertEqual(model.expandedMonitorDevice?.nonzeroCaseBattery, 63)
+        XCTAssertNil(model.expandedMonitorDevice?.left)
+        XCTAssertNil(model.expandedMonitorDevice?.right)
+    }
+
+    func testReenablingConnectivityRestoresCaseOnlyWhenPairReconnects() {
+        let suite = "com.wangqing.valora.case-reenable.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(settings: RevivalSettings(defaults: defaults))
+        model.settings.bluetoothEnabled = true
+        let controller = ConnectivityController(model, source: Empty(), sound: Silent())
+        controller.start(polling: false)
+        defer { controller.stop() }
+        let pair = "001122334455"
+        controller.verificationApply(connectedPair(pair, caseBattery: 72))
+        model.settings.bluetoothEnabled = false
+        controller.verificationApply(connectedPair(pair, caseBattery: 25))
+        XCTAssertTrue(model.devices.isEmpty)
+        model.settings.bluetoothEnabled = true
+        XCTAssertTrue(model.devices.isEmpty)
+        controller.verificationApply(connectedPair(pair, caseBattery: nil))
+        XCTAssertEqual(model.devices.first?.nonzeroCaseBattery, 72)
+    }
+
+    func testTransientGapsKeepModelAndLastNonzeroCaseReadingForTheSamePair() {
         let suite = "com.wangqing.valora.device-model-cache.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -408,24 +293,37 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
                                     caseBattery: 62, productID: 0x2013, vendorID: 0x004C)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [confirmed], output: "Speaker"))
         XCTAssertEqual(model.devices.first?.airPodsModel, .airPods3)
-        XCTAssertEqual(DeviceBatteryRow.data(devices: model.devices, enabled: true)?.name, "AirPods 3")
+        XCTAssertEqual(model.expandedMonitorDevice?.airPodsModel?.displayName, "AirPods 3")
 
-        // Same stable id, metadata temporarily missing (not worn / intermediate
-        // snapshot). The model may be retained by the existing cache; battery
-        // must not be.
         let transient = AudioDevice(id: "same", name: "Custom AirPods",
                                     left: nil, right: nil, single: nil,
                                     active: false, isAirPods: true, modelUID: "",
                                     caseBattery: nil, productID: nil, vendorID: nil)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [transient], output: "Speaker"))
-        let row = DeviceBatteryRow.data(devices: model.devices, enabled: true)
-        XCTAssertEqual(row?.name, "AirPods 3", "confirmed model survives a transient metadata gap")
-        XCTAssertEqual(row?.ears, "左--% 右--%", "battery must not be cached")
-        XCTAssertEqual(row?.caseText, "盒--%", "case battery must not be cached")
+        let current = model.expandedMonitorDevice
+        XCTAssertEqual(current?.airPodsModel?.displayName, "AirPods 3", "confirmed model survives a transient metadata gap")
+        XCTAssertNil(current?.left)
+        XCTAssertNil(current?.right)
+        XCTAssertEqual(current?.nonzeroCaseBattery, 62)
+
+        var update = transient
+        update.caseBattery = 0
+        controller.verificationApply(ConnectedAudioSnapshot(devices: [update], output: "Speaker"))
+        XCTAssertEqual(model.devices.first?.caseBattery, 62)
+        update.caseBattery = 48
+        controller.verificationApply(ConnectedAudioSnapshot(devices: [update], output: "Speaker"))
+        XCTAssertEqual(model.devices.first?.caseBattery, 48)
 
         controller.verificationApply(ConnectedAudioSnapshot(devices: [], output: ""))
-        XCTAssertNil(DeviceBatteryRow.data(devices: model.devices, enabled: true),
+        XCTAssertNil(model.expandedMonitorDevice,
                      "disconnect hides the row even though model metadata may remain cached")
+        var otherPair = transient
+        otherPair.id = "another"
+        otherPair.caseBattery = 0
+        controller.verificationApply(ConnectedAudioSnapshot(devices: [otherPair], output: "Speaker"))
+        XCTAssertNil(model.expandedMonitorDevice?.nonzeroCaseBattery)
+        controller.verificationApply(ConnectedAudioSnapshot(devices: [transient], output: "Speaker"))
+        XCTAssertEqual(model.devices.first?.caseBattery, 48)
         controller.stop()
     }
 }

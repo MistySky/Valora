@@ -1,8 +1,9 @@
 import AppKit
+import Synchronization
 import XCTest
 @testable import Valora
 
-/// V0093: the Codex usage line, its switch and the memory formats. Windowless.
+/// Quota parsing, notch formatting and the read-only provider lifecycle.
 @MainActor
 final class CodexUsageSummaryTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13 UTC
@@ -35,12 +36,9 @@ final class CodexUsageSummaryTests: XCTestCase {
 
     func testUnknownValuesNeverRenderAsZero() {
         let snap = snapshot(used5h: nil, reset5h: nil, usedWeek: nil, resetWeek: nil, credits: nil)
-        let five = CodexUsageSummaryFormatter.fiveHour(snap, now: now, calendar: calendar, locale: locale)
-        let week = CodexUsageSummaryFormatter.week(snap, now: now, calendar: calendar, locale: locale)
-        XCTAssertEqual(five, "5H — —")
-        XCTAssertEqual(week, "WEEK — —")
+        XCTAssertEqual(CodexUsageSummaryFormatter.percent(snap.fiveHour?.remainingPercent), "—")
+        XCTAssertEqual(CodexUsageSummaryFormatter.percent(snap.week?.remainingPercent), "—")
         XCTAssertEqual(CodexUsageSummaryFormatter.resetCredits(snap), "重置卡 —")
-        XCTAssertFalse(five.contains("0%"))
     }
 
     func testZeroUsedRendersFullRemaining() {
@@ -76,46 +74,15 @@ final class CodexUsageSummaryTests: XCTestCase {
 
     // MARK: - Reset times
 
-    /// V0093 follow-up: the 5H window carries its date as well, so the line is
-    /// unambiguous across midnight and does not rely on "today" inference.
-    func testFiveHourAlwaysCarriesDateAndTime() {
-        let reset = calendar.date(bySettingHour: 19, minute: 5, second: 0, of: now)!
-        let text = CodexUsageSummaryFormatter.fiveHour(
-            snapshot(used5h: 21, reset5h: reset, usedWeek: 3, resetWeek: reset, credits: 1),
-            now: now, calendar: calendar, locale: locale)
-        XCTAssertTrue(text.hasPrefix("5H 79% "), text)
-        XCTAssertTrue(text.contains("/"), "5H reset must include the date: \(text)")
-        XCTAssertTrue(text.contains(":"))
-    }
-
-    func testWeekAlwaysCarriesDateAndTime() {
+    func testNotchResetTimeIncludesDateAndTime() {
         let reset = calendar.date(byAdding: .day, value: 3, to: now)!
-        let text = CodexUsageSummaryFormatter.time(reset, now: now, style: .dateAndTime,
+        let text = CodexUsageSummaryFormatter.time(reset,
                                                    calendar: calendar, locale: locale)
         XCTAssertTrue(text.contains("/"), "week reset must not be a bare clock time: \(text)")
         XCTAssertTrue(text.contains(":"))
     }
 
     // MARK: - Line width with the real font
-
-    func testLongestCommonLineFitsTheContentWidth() {
-        let snap = snapshot(used5h: 0, reset5h: nil, usedWeek: 0, resetWeek: nil, credits: 99)
-        let tokens = [
-            CodexUsageSummaryFormatter.fiveHour(snap, now: now, calendar: calendar, locale: locale),
-            CodexUsageSummaryFormatter.week(snap, now: now, calendar: calendar, locale: locale),
-            CodexUsageSummaryFormatter.resetCredits(snap)
-        ]
-        // Worst realistic case: 100% and full timestamps.
-        let worst = ["5H 100% 12/31 23:59", "WEEK 100% 12/31 23:59", "重置卡 99 张"]
-        for set in [tokens, worst] {
-            let widths = set.map { text -> CGFloat in
-                (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
-            }
-            let total = widths.reduce(0, +) + 12 * CGFloat(set.count - 1)
-            // 400 panel - 2*16 content margin - 2*12 card padding.
-            XCTAssertLessThanOrEqual(total, 344, "line too wide: \(set)")
-        }
-    }
 
     // MARK: - Memory formats
 
@@ -132,36 +99,221 @@ final class CodexUsageSummaryTests: XCTestCase {
         XCTAssertNotEqual(UIStyle.memoryCapacityString(32 * gib), "32.0 GB")
     }
 
-    // MARK: - Settings placement
-
-    func testCodexUsagePageSitsRightBelowSystemMonitorInTheMenuBarGroup() {
-        let pages = SettingsSidebar.orderedPages
-        guard let monitor = pages.firstIndex(of: .systemMonitor),
-              let codex = pages.firstIndex(of: .codexUsage) else {
-            return XCTFail("missing pages")
-        }
-        XCTAssertEqual(codex, monitor + 1)
-        XCTAssertEqual(SettingsPage.codexUsage.displayTitle, "Codex 用量")
-    }
-
     // MARK: - Provider lifecycle
 
     private final class ManualScheduler: CodexRefreshScheduling {
         private(set) var tokens: [ManualToken] = []
         func schedule(after interval: TimeInterval,
                       action: @escaping @MainActor () -> Void) -> any CodexScheduledRefresh {
-            let token = ManualToken(action: action)
+            let token = ManualToken(interval: interval, action: action)
             tokens.append(token)
             return token
         }
     }
 
     private final class ManualToken: CodexScheduledRefresh {
+        let interval: TimeInterval
         let action: @MainActor () -> Void
         private(set) var cancelled = false
-        init(action: @escaping @MainActor () -> Void) { self.action = action }
+        init(interval: TimeInterval, action: @escaping @MainActor () -> Void) {
+            self.interval = interval
+            self.action = action
+        }
         func cancel() { cancelled = true }
         func fire() { action() }
+    }
+
+    private final class Clock: Sendable {
+        private let time = Mutex(Date(timeIntervalSince1970: 1_700_000_000))
+        var now: Date { time.withLock { $0 } }
+        func advance(_ seconds: TimeInterval) { time.withLock { $0.addTimeInterval(seconds) } }
+    }
+
+    @MainActor private final class Reader {
+        var pending: CheckedContinuation<CodexRateLimits, any Error>?
+        func read() async throws -> CodexRateLimits {
+            try await withCheckedThrowingContinuation { pending = $0 }
+        }
+        func finish(_ result: Result<CodexRateLimits, any Error>) {
+            let waiting = pending
+            pending = nil
+            waiting?.resume(with: result)
+        }
+    }
+
+    private func waitFor(_ condition: @MainActor () -> Bool, line: UInt = #line) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertTrue(condition(), line: line)
+    }
+
+    private func reading(week: Double? = nil, reset: Date? = nil, creditExpiry: Date? = nil) -> CodexRateLimits {
+        CodexRateLimits(fiveHour: nil, week: week.map { CodexQuotaWindow(usedPercent: $0, resetsAt: reset) },
+                        resetAvailableCount: nil, resetCredits: creditExpiry.map { [CodexResetCredit(id: "1", expiresAt: $0)] } ?? [],
+                        observedAt: now)
+    }
+
+    func testExpandedOnlyReopenShowsFreshQuotaImmediatelyAndRevalidatesOlderReadingInPlace() async {
+        let clock = Clock()
+        let scheduler = ManualScheduler()
+        let reader = Reader()
+        let provider = CodexUsageProvider(readLimits: { try await reader.read() }, now: { clock.now }, scheduler: scheduler)
+        provider.start()
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 49)))
+        await waitFor { !provider.isRefreshing }
+        let saved = provider.snapshot
+        let oldTimer = scheduler.tokens.last
+        provider.suspend()
+        provider.suspend()
+        XCTAssertEqual(provider.snapshot, .initial)
+        XCTAssertEqual(oldTimer?.cancelled, true)
+        oldTimer?.fire()
+        clock.advance(10)
+        provider.start()
+        provider.refreshOnOpen()
+        oldTimer?.fire()
+        XCTAssertEqual(provider.snapshot, saved)
+        XCTAssertEqual(provider.requestCount, 1)
+        XCTAssertEqual(scheduler.tokens.last?.interval, 170)
+        scheduler.tokens.last?.fire()
+        await waitFor { reader.pending != nil }
+        provider.suspend()
+        clock.advance(5)
+        provider.start()
+        let resumedTimer = scheduler.tokens.last
+        XCTAssertEqual(resumedTimer?.interval, 165)
+        reader.finish(.success(reading(week: 99)))
+        await waitFor { !provider.isRefreshing }
+        XCTAssertEqual(provider.snapshot, saved)
+        XCTAssertTrue(scheduler.tokens.last === resumedTimer)
+        XCTAssertEqual(resumedTimer?.cancelled, false)
+        provider.suspend()
+        clock.advance(35)
+        provider.start()
+        XCTAssertEqual(provider.snapshot, saved)
+        XCTAssertTrue(provider.isRefreshing)
+        provider.refreshOnOpen()
+        XCTAssertEqual(provider.requestCount, 3)
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 51)))
+        await waitFor { provider.snapshot.week?.usedPercent == 51 }
+        provider.stop()
+    }
+
+    func testSuspendedReadingsExpireAtTheFirstServiceBoundaryOrSamplingDeadline() async {
+        let expiry = now.addingTimeInterval(12)
+        for (value, elapsed) in [(reading(week: 51, reset: expiry), 12.0),
+                                 (reading(week: 51, creditExpiry: expiry), 12.0),
+                                 (reading(week: 51), 180.0)] {
+            let clock = Clock()
+            let provider = CodexUsageProvider(readLimits: { value }, now: { clock.now }, scheduler: ManualScheduler())
+            provider.start()
+            await waitFor { !provider.isRefreshing }
+            provider.suspend()
+            clock.advance(elapsed)
+            provider.start()
+            XCTAssertEqual(provider.snapshot.status, .loading)
+            XCTAssertEqual(provider.requestCount, 2)
+            provider.stop()
+        }
+    }
+
+    func testStopWhileSuspendedForgetsCacheAndRejectsAnEarlierInFlightResult() async {
+        let clock = Clock()
+        let reader = Reader()
+        let provider = CodexUsageProvider(readLimits: { try await reader.read() }, now: { clock.now }, scheduler: ManualScheduler())
+        provider.start()
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 49)))
+        await waitFor { !provider.isRefreshing }
+        clock.advance(46)
+        provider.refreshOnOpen()
+        await waitFor { reader.pending != nil }
+        provider.suspend()
+        provider.stop()
+        provider.stop()
+        provider.start()
+        XCTAssertFalse(provider.snapshot.hasSuccessfulData)
+        XCTAssertEqual(provider.requestCount, 2)
+        reader.finish(.success(reading(week: 99)))
+        await waitFor { reader.pending != nil }
+        XCTAssertEqual(provider.requestCount, 3)
+        XCTAssertNil(provider.snapshot.week)
+        XCTAssertEqual(provider.discardedCount, 1)
+        reader.finish(.success(reading(week: 17)))
+        await waitFor { provider.snapshot.week?.usedPercent == 17 }
+        provider.stop()
+    }
+
+    func testReopenAfterRefreshTimeoutKeepsRecentQuotaWhileWaitingToRetry() async {
+        let clock = Clock()
+        let scheduler = ManualScheduler()
+        let reader = Reader()
+        let provider = CodexUsageProvider(readLimits: { try await reader.read() }, now: { clock.now }, scheduler: scheduler)
+        provider.start()
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 49)))
+        await waitFor { !provider.isRefreshing }
+        clock.advance(46)
+        provider.refreshOnOpen()
+        await waitFor { reader.pending != nil }
+        reader.finish(.failure(CodexUsageError.timeout))
+        await waitFor { !provider.isRefreshing }
+        provider.suspend()
+        clock.advance(15)
+        provider.start()
+        provider.refreshOnOpen()
+        XCTAssertEqual(provider.snapshot.week?.usedPercent, 49)
+        XCTAssertEqual(provider.requestCount, 2)
+        XCTAssertEqual(scheduler.tokens.last?.interval, 45)
+        provider.stop()
+    }
+
+    func testAccountRejectionDropsQuotaAndReopeningRespectsRemainingFailureCooldown() async {
+        let clock = Clock()
+        let scheduler = ManualScheduler()
+        let reader = Reader()
+        let provider = CodexUsageProvider(readLimits: { try await reader.read() }, now: { clock.now }, scheduler: scheduler)
+        provider.start()
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 49)))
+        await waitFor { !provider.isRefreshing }
+        clock.advance(46)
+        provider.refreshOnOpen()
+        await waitFor { reader.pending != nil }
+        reader.finish(.failure(CodexUsageError.notSignedIn))
+        await waitFor { !provider.isRefreshing }
+        XCTAssertNil(provider.snapshot.week)
+        provider.suspend()
+        clock.advance(15)
+        provider.start()
+        provider.refreshOnOpen()
+        XCTAssertEqual(provider.snapshot.status, .notSignedIn)
+        XCTAssertEqual(provider.requestCount, 2)
+        XCTAssertEqual(scheduler.tokens.last?.interval, 45)
+        provider.stop()
+    }
+
+    func testEmptyResponseRechecksAtFreshnessDeadlineAfterReopening() async {
+        let clock = Clock()
+        let scheduler = ManualScheduler()
+        let empty = reading()
+        let provider = CodexUsageProvider(readLimits: { empty }, now: { clock.now }, scheduler: scheduler)
+        provider.start()
+        await waitFor { !provider.isRefreshing }
+        provider.suspend()
+        clock.advance(20)
+        provider.start()
+        provider.refreshOnOpen()
+        XCTAssertFalse(provider.snapshot.hasMonitorDetail)
+        XCTAssertEqual(provider.requestCount, 1)
+        XCTAssertEqual(scheduler.tokens.last?.interval, 25)
+        scheduler.tokens.last?.fire()
+        XCTAssertEqual(provider.requestCount, 2)
+        provider.stop()
     }
 
     func testStopCancelsTheScheduledRefreshAndIgnoresTheOldCallback() async {
@@ -188,36 +340,8 @@ final class CodexUsageSummaryTests: XCTestCase {
         XCTAssertFalse(provider.isRunningForTest)
     }
 
-    func testDisablingRemovesTheRowWithoutTouchingMonitorOrCalendar() {
-        let visibility = MenuBarPanelVisibility()
-        visibility.monitorVisible = true
-        visibility.calendarVisible = true
-        visibility.codexUsageVisible = true
-        visibility.codexUsageVisible = false
-        XCTAssertTrue(visibility.monitorVisible)
-        XCTAssertTrue(visibility.calendarVisible)
-    }
-
     private actor Counter {
         private(set) var value = 0
         func increment() { value += 1 }
-    }
-
-    /// V0094: both summary rows live in one Grid, so the three columns share
-    /// widths. Measured with the real caption font; nothing is scaled down.
-    func testTwoRowsShareColumnWidthsAndFitTheCard() {
-        let font = NSFont.systemFont(ofSize: 11)
-        func width(_ text: String) -> CGFloat {
-            (text as NSString).size(withAttributes: [.font: font]).width
-        }
-        let row1 = ["内存 32 GB 9.0 GB", "磁盘 494.4 GB 263.7 GB", "已运行 2 天"]
-        let row2 = ["5H 100% 12/31 23:59", "WEEK 100% 12/31 23:59", "重置卡 99 张"]
-        let columns = (0..<3).map { max(width(row1[$0]), width(row2[$0])) }
-        let total = columns.reduce(0, +) + 12 * 2
-        // 400 panel - 2*16 content margin - 2*12 card padding = 344pt.
-        XCTAssertLessThanOrEqual(total, 344, "two-row grid overflows: \(total)pt")
-        // Column 1 must be wide enough for both 内存 and 5H, etc.
-        XCTAssertGreaterThanOrEqual(columns[0], width(row1[0]))
-        XCTAssertGreaterThanOrEqual(columns[1], width(row2[1]))
     }
 }

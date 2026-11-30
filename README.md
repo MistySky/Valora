@@ -9,21 +9,36 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- [Valora 1.1.0](https://github.com/MistySky/Valora/releases/tag/v1.1.0) ships build 86 from `codex/performance-preserve-motion`. The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization.
+- Download the signed arm64 DMG and its checksums from [Valora 2.0.0](https://github.com/MistySky/Valora/releases/tag/v2.0.0). It uses the `Valora Self-Signed` identity and is distributed without Apple notarization.
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
 
 ## Scope
 
+### 2.0.0
+
+Under **Notch** in Settings, **Codex Usage** and **Connectivity** each have one switch. On a display without a physical notch, enabled readings appear as soon as the music wings return to their default shape. The readings stay visible as the pointer enters. The physical camera cutout only affects where the expanded content can be drawn.
+
+With Music enabled, expanding the notch opens the player first. Click to expand, or hover with **General → Expand on hover** enabled when music or monitoring content is available. The bar-chart button to the left of the playback controls opens available readings on either display. It mirrors the audio-output button and uses the album-cover flip inside the player outline. Closing and reopening returns to music. With Music disabled, expanding opens the monitor directly. A physical notch can request its first Codex reading as it opens.
+
+The music switch controls playback monitoring and audio-output polling. Codex and headphone battery readings have their own switches and remain available with music off. Disabling Codex stops its reads and refresh timer. Disabling Connectivity stops Bluetooth device polling and connection listeners.
+
+The headphone row keeps its place above the Codex rows. On a physical notch it sits below the camera. An unavailable or disabled source leaves its space empty. Earbuds with equal levels share one reading, and the case retains its last nonzero charge. The orange and green bars show the percentage **used** in the five-hour and weekly Codex windows. Their reset dates and the earliest upcoming card expiry share the same right edge. The compact notch shows **remaining** quota. The menu-bar panel contains the calendar and system-monitor summary.
+
+The monitor uses the full player height, including space for expanded volume controls and lyrics, and shares the available height between the Codex rows. The title stays near the headphone divider, each progress bar stays with its label, and the reset-card row has room above the curved bottom edge.
+
+Locking the session or hiding the desktop notch suspends quota reads. On a physical notch, closing the expanded player also suspends them. Within the same run, reopening can immediately show a successful reading from the past three minutes. From 45 seconds onward it refreshes that reading in place. After a quota reset, card expiry, or the three-minute limit, the next opening waits for a new reading. Turning off Codex Usage clears the saved reading.
+
+### Released features
+
 Music with compact/expanded lyrics, lock-screen music card and lock/unlock
 animation, device connectivity switch with automatic 3D artwork, Calmon calendar
-and system monitor status items, and a Codex usage row inside the shared monitor
-panel. Downloads, the Chrome bridge and the composite status ring were removed
+and system monitor status items, and notch-only Codex and headphone readings. Downloads, the Chrome bridge and the composite status ring were removed
 and are not coming back.
 
-Settings: General, Music, Lock Screen, Connectivity, Calendar, System Monitor,
-Codex Usage, About. See `AGENTS.md` for the current per-page contract.
+Settings: General, Music, Lock Screen, Connectivity, Codex Usage, Calendar,
+System Monitor, About. See `AGENTS.md` for the current per-page contract.
 
 ## Branding
 
@@ -34,7 +49,7 @@ Codex Usage, About. See `AGENTS.md` for the current per-page contract.
 ## Build
 
 ```sh
-VALORA_LYRICS_EXPERIMENT=1 ./scripts/build.sh --version 1.1.0 --output-dir /private/tmp/valora-candidate
+VALORA_LYRICS_EXPERIMENT=1 ./scripts/build.sh --output-dir /private/tmp/valora-candidate
 ```
 
 This builds the pinned MediaRemote adapter, the SwiftPM release binary and a

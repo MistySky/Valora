@@ -41,8 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusMenu: NSMenu?
     private var bluetoothAuthorizationRequester: BluetoothAuthorizationRequester?
     private var menuBarModules: MenuBarModuleController?
-    /// Owns the single read-only Codex quota refresh for this process.
-    private var codexUsage: CodexUsageProvider?
+    /// Desktop quota demand follows the selected notch through its lifecycle.
+    private var codexBinding: AnyCancellable?
     private var coordinator: WindowCoordinator!
     private var lockMusic: LockMusicCoordinator?
     private var displayPower: DisplayPowerMonitor?
@@ -119,13 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if startupMode == .previewMenuBarModules {
-            // Isolated native preview of the two Calmon modules. No media,
-            // Bluetooth, EventKit authorization or real calendar query. The
-            // device row uses this local fixture instead of a real read.
-            settings.bluetoothEnabled = true
-            model.devices = [AudioDevice(id: "preview-airpods", name: "AirPods Pro",
-                                         left: 85, right: 78, single: nil, active: true,
-                                         isAirPods: true, modelUID: "2014 4c")]
+            // Isolated preview uses the calendar fixture and system summary.
             setupMenu()
             return
         }
@@ -453,6 +447,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.lyricsController = LyricsController(model: model, provider: lyricsProvider)
         model.lyricsController?.start()
 
+        if startupMode == .production {
+            reconcileDisplaySelection()
+            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reconcileDisplaySelection()
+                    }
+                }.store(in: &subscriptions)
+        }
         coordinator = WindowCoordinator(model)
         coordinator.start(trackPointer: startupMode == .production)
 
@@ -502,7 +505,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CompactWaveformView.setDisplaysAsleep(asleep)
         }
         model.media.refreshDisplayPower = { [weak power] in power?.refresh() }
-        power.start()
+        power.followSettings(settings).store(in: &subscriptions)
+        observeNotchQuota(displayPower: power)
         model.media.start()
         model.audio.start()
         model.bluetooth.start()
@@ -591,20 +595,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = item
     }
 
-    /// The explicit General "show menu bar icon" switch controls only the
-    /// Outline-v7 application entry. Hiding it leaves the notch, music and
-    /// every module intact; showing it reuses the same item/menu route.
     /// Lazily builds the provider once. Without a local engine the provider still
     /// exists, reports `missingEngine`, and never spawns anything.
-    private func codexUsageProvider() -> CodexUsageProvider {
-        if let codexUsage { return codexUsage }
+    private static func makeCodexUsageProvider() -> CodexUsageProvider {
         let client = CodexAppServerClient.locate().map { CodexAppServerClient(executable: $0) }
-        let provider = CodexUsageProvider(readLimits: {
+        return CodexUsageProvider(readLimits: {
             guard let client else { throw CodexUsageError.missingEngine }
             return try await client.readRateLimits()
         })
-        codexUsage = provider
-        return provider
     }
 
     private func setApplicationStatusItemVisible(_ visible: Bool) {
@@ -612,12 +610,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { statusItem?.isVisible = false }
     }
 
+    private func reconcileDisplaySelection() {
+        settingsDraft.reconcileDisplaySelection(in: LockDisplayPolicy.availableDisplays())
+    }
+
+    private func observeNotchQuota(displayPower: DisplayPowerMonitor) {
+        let systemLocked = Deferred {
+            let center = DistributedNotificationCenter.default()
+            let lock = center.publisher(for: Notification.Name("com.apple.screenIsLocked")).map { _ in true }
+            let unlock = center.publisher(for: Notification.Name("com.apple.screenIsUnlocked")).map { _ in false }
+            return lock.merge(with: unlock)
+                .receive(on: DispatchQueue.main)
+                .prepend(LockActivationRegistry.productionSessionLocked() ?? false)
+        }
+        codexBinding = CodexNotchDemand.observe(model, systemLocked: systemLocked.eraseToAnyPublisher(),
+            displaysAsleep: displayPower.$allDisplaysAsleep.eraseToAnyPublisher(),
+            makeProvider: Self.makeCodexUsageProvider)
+    }
+
     private func applyFeatureSettings() {
         guard menuBarModules != nil else { return }
         menuBarModules?.setSystemMonitorVisible(settingsDraft.value("enableSystemMonitor", true))
         menuBarModules?.setCalendarVisible(true)
-        menuBarModules?.setCodexUsage(codexUsageProvider(),
-                                      visible: settingsDraft.value("enableCodexUsage", false))
         setApplicationStatusItemVisible(settingsDraft.value("showApplicationMenuBarIcon", true))
     }
 
@@ -676,13 +690,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let monitor = SystemMonitor()
         menuBarModules = MenuBarModuleController(
             monitor: monitor, calendar: calendar,
-            appModel: model, settings: settings,
             onSettings: { [weak self] in self?.showSettings() },
             onQuit: { [weak self] in self?.quit() })
         menuBarModules?.setSystemMonitorVisible(settingsDraft.value("enableSystemMonitor", true))
         menuBarModules?.setCalendarVisible(true)
-        menuBarModules?.setCodexUsage(codexUsageProvider(),
-                                      visible: settingsDraft.value("enableCodexUsage", false))
         menuBarModules?.start()
         setApplicationStatusItemVisible(settingsDraft.value("showApplicationMenuBarIcon", true))
         if startupMode == .production {
@@ -730,9 +741,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenu = nil
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === statusMenu { rebuildStatusMenu(menu) }
-    }
 
     /// QA entry that reuses the exact production application-menu builder.
     /// It does not start media, configure a status item, or dispatch any menu
@@ -744,6 +752,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return menu
     }
     #endif
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === statusMenu { rebuildStatusMenu(menu) }
+    }
 
     private func rebuildStatusMenu(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -765,10 +777,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let displayItem = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu()
         let selected = settingsDraft.value("showOnDisplay", "Main display")
-        let options = SettingsDisplayCatalog.menuChoices(for: LockDisplayPolicy.availableDisplays(), forLock: false, selection: selected)
-        for (index, entry) in options.enumerated() {
+        let options = SettingsDisplayCatalog.menuChoices(for: LockDisplayPolicy.availableDisplays())
+        for entry in options {
             let option = entry.key
-            if index > 0 && options[index - 1].key == "All displays" { displayMenu.addItem(.separator()) }
             let item = NSMenuItem(title: entry.title, action: #selector(selectDisplay(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = option; item.state = option == selected ? .on : .off
             item.image = NSImage(systemSymbolName: SettingsDisplayCatalog.symbol(for: option), accessibilityDescription: nil)
@@ -854,12 +865,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Do not touch the lazy model here when no controller was constructed;
         // termination must not create an AppModel/ConnectivityController and
         // accidentally start its lifecycle.
+        codexBinding?.cancel()
+        codexBinding = nil
         displayPower?.onChange = nil
         displayPower?.stop()
         displayPower = nil
-        codexUsage?.stop()
-        codexUsage = nil
         if modelWasLoaded {
+            model.codexUsage?.stop()
             lockMusic?.stop()
             lockMusic = nil
             #if VALORA_DEVELOPMENT

@@ -53,22 +53,16 @@ final class EventKitHolidayTransport: HolidayEventTransport {
 
     func events(calendarID: String, range: DateInterval) async -> [HolidayEventRecord]? {
         nonisolated(unsafe) let store = self.store
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                guard let calendar = store.calendars(for: .event)
-                    .first(where: { $0.calendarIdentifier == calendarID }) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let predicate = store.predicateForEvents(withStart: range.start, end: range.end,
-                                                         calendars: [calendar])
-                let records = store.events(matching: predicate).map { event in
-                    HolidayEventRecord(id: event.eventIdentifier ?? UUID().uuidString,
-                                       title: event.title ?? "", start: event.startDate,
-                                       end: event.endDate, calendarID: calendar.calendarIdentifier,
-                                       calendarTitle: calendar.title)
-                }
-                continuation.resume(returning: records)
+        return await queue.readUnlessCancelled {
+            guard let calendar = store.calendars(for: .event)
+                .first(where: { $0.calendarIdentifier == calendarID }) else { return nil }
+            let predicate = store.predicateForEvents(withStart: range.start, end: range.end,
+                                                    calendars: [calendar])
+            return store.events(matching: predicate).map { event in
+                HolidayEventRecord(id: event.eventIdentifier ?? UUID().uuidString,
+                                   title: event.title ?? "", start: event.startDate,
+                                   end: event.endDate, calendarID: calendar.calendarIdentifier,
+                                   calendarTitle: calendar.title)
             }
         }
     }
@@ -148,7 +142,7 @@ final class HolidayProvider {
     private var markersByKey: [String: Marker] = [:]
     private var loadedRange: DateInterval?
     private var generation: UInt64 = 0
-    private var fetchInFlight = false
+    private var fetchTask: Task<Void, Never>?
     private var pendingRange: DateInterval?
     private var discoveryAttempted = false
     private var observer: NSObjectProtocol?
@@ -280,12 +274,11 @@ final class HolidayProvider {
         guard let transport = ensureTransport() else { return }
         generation &+= 1
         let requestedGeneration = generation
-        if fetchInFlight {
+        if fetchTask != nil {
             pendingRange = range
             return
         }
-        fetchInFlight = true
-        Task { @MainActor [weak self, transport] in
+        fetchTask = Task { @MainActor [weak self, transport] in
             guard let self else { return }
             // Re-check at the actual transport execution boundary, not only in
             // the caller that queued the Task. A hide/stop/revoke between these
@@ -298,7 +291,7 @@ final class HolidayProvider {
                 return
             }
             let records = await transport.events(calendarID: calendarID, range: range)
-            let mapped = records.map { Self.map(records: $0, range: range, calendar: self.calendar) }
+            let mapped = Task.isCancelled ? nil : records.map { Self.map(records: $0, range: range, calendar: self.calendar) }
             self.finishFetch(generation: requestedGeneration, range: range,
                              calendarID: calendarID, title: self.selectedCalendarTitle ?? "",
                              records: mapped)
@@ -309,7 +302,7 @@ final class HolidayProvider {
     /// touches transport. If the panel is still active and a newer range was
     /// queued, start exactly that latest range; otherwise leave for a later open.
     private func rejectBeforeTransport(generation requestedGeneration: UInt64, calendarID: String) {
-        fetchInFlight = false
+        fetchTask = nil
         guard started, panelVisible, authorizationCheck(), !fixtureActive,
               let pending = pendingRange, let selected = selectedCalendarID else { return }
         pendingRange = nil
@@ -319,7 +312,7 @@ final class HolidayProvider {
     private func finishFetch(generation requestedGeneration: UInt64, range: DateInterval, calendarID: String,
                              title: String,
                              records: (festivals: [String: [Festival]], arrangements: [String: [Festival]], markers: [String: Marker])?) {
-        fetchInFlight = false
+        fetchTask = nil
         guard started, panelVisible, authorizationCheck() else {
             invalidateEvents()
             return
@@ -332,19 +325,15 @@ final class HolidayProvider {
             sourceStatus = .active(title)
             revision += 1
             onHolidayDataChanged?()
-        } else if selectedCalendarID == calendarID, authorizationCheck() {
-            // A newer range is already queued; do not publish this old result.
-        } else {
-            invalidateEvents()
         }
-        if let pending = pendingRange, selectedCalendarID != nil, authorizationCheck() {
+        if let pending = pendingRange, let selected = selectedCalendarID {
             pendingRange = nil
             // A rebuild triggered by this publication can queue the same range;
             // it is already covered by the result that just landed.
             if let covered = loadedRange, covered.start <= pending.start, covered.end >= pending.end {
                 return
             }
-            loadEvents(range: pending, calendarID: selectedCalendarID!)
+            loadEvents(range: pending, calendarID: selected)
         }
     }
 
@@ -375,6 +364,7 @@ final class HolidayProvider {
     }
 
     func invalidateEvents() {
+        fetchTask?.cancel()
         generation &+= 1
         pendingRange = nil
         eventsByKey = [:]
@@ -387,6 +377,7 @@ final class HolidayProvider {
     func setPanelVisible(_ visible: Bool) {
         panelVisible = visible
         if !visible {
+            fetchTask?.cancel()
             generation &+= 1
             pendingRange = nil
             removeObserver()
@@ -401,13 +392,21 @@ final class HolidayProvider {
     func stop() {
         started = false
         panelVisible = false
+        releaseHolidaySource()
+    }
+
+    @discardableResult
+    func releaseHolidaySource() -> Bool {
+        guard transport != nil || discoveryAttempted || fixtureActive else { return false }
         fixtureActive = false
         removeObserver()
         transport = nil
         discoveryAttempted = false
         selectedCalendarID = nil
         selectedCalendarTitle = nil
+        sourceStatus = .inactive
         invalidateEvents()
+        return true
     }
 
     func start() {

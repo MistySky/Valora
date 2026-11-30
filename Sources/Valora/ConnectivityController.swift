@@ -3,7 +3,6 @@ import Combine
 import Foundation
 import ReferenceCore
 import SwiftUI
-import ReferenceCore
 
 @MainActor
 protocol LowBatterySoundPlaying: AnyObject {
@@ -67,6 +66,9 @@ final class ConnectivityController {
     /// generic headphone icon, while a different id never inherits it.
     private var metadataCache: [String: (modelUID: String, name: String, isAirPods: Bool,
                                          productID: UInt16?, vendorID: UInt16?)] = [:]
+    private static let caseBatteryKey = "lastKnownAirPodsCaseBatteryByID"
+    private lazy var lastCaseBattery = (model.settings.defaults.dictionary(forKey: Self.caseBatteryKey)
+        as? [String: Int] ?? [:]).filter { (1...100).contains($0.value) }
     private var lastActiveAirPodsIDs = Set<String>()
     private var lastActiveAudioID: String?
     private let clock: () -> TimeInterval
@@ -156,8 +158,7 @@ final class ConnectivityController {
     /// Manual/poll query entry. One in-flight query is a hard bound; a hung
     /// synchronous IOBluetooth read cannot create a second concurrent query.
     func refresh() {
-        guard started, authorizationGate(), model.settings.bluetoothEnabled,
-              !model.previewMode else { return }
+        guard started, model.settings.bluetoothEnabled, !model.previewMode, authorizationGate() else { return }
         if queryTask != nil || queryInFlight {
             // A normal poll must not queue another read. Event-driven callers
             // set pendingRefresh before calling this; retain that one flag.
@@ -172,6 +173,11 @@ final class ConnectivityController {
         queryInFlight = true
         queryTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            if Task.isCancelled {
+                self.queryInFlight = false
+                if self.started, self.model.settings.bluetoothEnabled, self.pollingEnabled { self.refresh() }
+                return
+            }
             let snapshot = await self.source.snapshot()
             let stillCurrent = !Task.isCancelled
                 && self.queryGeneration == generation
@@ -198,22 +204,6 @@ final class ConnectivityController {
                 self.pendingRefresh = false
                 self.refresh()
             }
-        }
-    }
-
-    /// Explicit user hand action: run one read even while the total switch is
-    /// off or authorization is unknown. This is the only path that can cause
-    /// the native API to surface its system authorization UI. Its result is
-    /// intentionally not applied as a device/toast snapshot.
-    func requestAccessProbe() {
-        guard started, !model.previewMode, queryTask == nil, !queryInFlight else { return }
-        let generation = queryGeneration
-        queryInFlight = true
-        queryTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await self.source.snapshot()
-            self.queryInFlight = false
-            if self.queryGeneration == generation { self.queryTask = nil }
         }
     }
 
@@ -298,10 +288,23 @@ final class ConnectivityController {
                     device.name = cached.name
                 }
                 if !device.isAirPods && cached.isAirPods { device.isAirPods = true }
-                // Model identity only. Battery is never cached: a later snapshot
-                // with missing percentages must show "--%" rather than stale data.
                 if device.productID == nil { device.productID = cached.productID }
                 if device.vendorID == nil { device.vendorID = cached.vendorID }
+            }
+            // Only a native ID can associate a case reading with the same pair.
+            // The name/model fallback contains a NUL and may match several pairs.
+            let hasStableID = !device.id.isEmpty && !device.id.contains("\u{0}")
+            let canCacheCase = hasStableID && DeviceBatteryRow.isRecognizedAirPods(device)
+                && device.airPodsModel != .max && device.airPodsModel != .max2
+            if canCacheCase {
+                if let reading = device.nonzeroCaseBattery {
+                    if lastCaseBattery[device.id] != reading {
+                        lastCaseBattery[device.id] = reading
+                        model.settings.defaults.set(lastCaseBattery, forKey: Self.caseBatteryKey)
+                    }
+                } else {
+                    device.caseBattery = lastCaseBattery[device.id]
+                }
             }
             if !device.modelUID.isEmpty || device.isAirPods || device.productID != nil {
                 metadataCache[device.id] = (device.modelUID, device.name, device.isAirPods,
@@ -341,7 +344,7 @@ final class ConnectivityController {
         lastActiveAudioID = activeAudioID
         // Display data is only re-published when the rendered row actually
         // changes. The 3s poll returns the same devices/output most of the
-        // time, and every assignment above invalidates the shared summary,
+        // time, and every assignment above invalidates the device presentation,
         // the lock coordinator and the notch. Business decisions below always
         // run on the fresh snapshot, so arrivals, pending connections, low
         // battery edges and disconnect cleanup keep their existing timing.

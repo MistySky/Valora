@@ -1,5 +1,49 @@
+import Combine
 import Foundation
 import Observation
+
+enum CodexNotchDemand: Equatable {
+    case disabled, suspended, compact, expanded
+
+    /// Subscribe to system lock events only while quota is enabled. The lock
+    /// card can be disabled independently, so its presentation flag alone
+    /// cannot tell whether the desktop is available.
+    @MainActor
+    static func observe(_ model: AppModel, systemLocked: AnyPublisher<Bool, Never>,
+                        displaysAsleep: AnyPublisher<Bool, Never>,
+                        makeProvider: @escaping @MainActor () -> CodexUsageProvider) -> AnyCancellable {
+        let desktopAvailable = model.$notchSurfaceOnScreen
+            .combineLatest(model.$isSessionLocked, systemLocked, displaysAsleep)
+            .map { visible, lockPresentation, locked, asleep in
+                visible && !lockPresentation && !locked && !asleep
+            }
+            .removeDuplicates()
+        let enabledDemand = desktopAvailable.combineLatest(model.$presentation.map(\.expanded).removeDuplicates(),
+                                                           model.$notchGeometry.map(\.hasPhysicalNotch).removeDuplicates())
+            .map { available, expanded, physical -> Self in
+                guard available else { return .suspended }
+                if expanded { return .expanded }
+                return physical ? .suspended : .compact
+            }
+            .eraseToAnyPublisher()
+        return model.settings.$codexUsageEnabled.removeDuplicates()
+            .map { $0 ? enabledDemand : Just(Self.disabled).eraseToAnyPublisher() }
+            .switchToLatest()
+            .removeDuplicates()
+            .sink { [weak model] demand in
+                guard let model else { return }
+                switch demand {
+                case .disabled: model.codexUsage?.stop()
+                case .suspended: model.codexUsage?.suspend()
+                case .compact, .expanded:
+                    let provider = model.codexUsage ?? makeProvider()
+                    if model.codexUsage == nil { model.codexUsage = provider }
+                    provider.start()
+                    if demand == .expanded { provider.refreshOnOpen() }
+                }
+            }
+    }
+}
 
 /// Owns one bounded Codex quota read at a time. It never sends a model request,
 /// changes a login, reads auth.json, starts a thread/turn, or consumes a reset
@@ -10,7 +54,9 @@ import Observation
 final class CodexUsageProvider {
     private(set) var snapshot: CodexUsageSnapshot = .initial
     private(set) var isRefreshing = false
+    #if VALORA_DEVELOPMENT
     var isRunningForTest: Bool { active }
+    #endif
 
     @ObservationIgnored private let readLimits: @Sendable () async throws -> CodexRateLimits
     @ObservationIgnored private let now: @Sendable () -> Date
@@ -25,6 +71,7 @@ final class CodexUsageProvider {
     @ObservationIgnored private var pendingRefresh = false
     @ObservationIgnored private var consecutiveFailures = 0
     @ObservationIgnored private var lastFailureAt: Date?
+    @ObservationIgnored private var suspendedSnapshot: CodexUsageSnapshot?
     @ObservationIgnored private(set) var requestCount = 0
     @ObservationIgnored private(set) var completionCount = 0
     @ObservationIgnored private(set) var discardedCount = 0
@@ -47,16 +94,46 @@ final class CodexUsageProvider {
     func start() {
         guard !active else { return }
         active = true
-        // An old, cancelled request remains the one actual in-flight owner.
-        // Restart only queues a latest request until that work really returns.
-        if inFlight != nil {
-            pendingRefresh = true
-            return
+        if let saved = suspendedSnapshot {
+            suspendedSnapshot = nil
+            let current = now()
+            if let observed = saved.observedAt, saved.hasSuccessfulData {
+                let age = current.timeIntervalSince(observed)
+                let crossedBoundary = Self.serviceBoundaries(saved).contains { observed < $0 && $0 <= current }
+                if age >= 0, age < refreshInterval, !crossedBoundary {
+                    snapshot = saved
+                    if let failed = lastFailureAt {
+                        let remaining = failureCooldown - current.timeIntervalSince(failed)
+                        if remaining > 0, remaining <= failureCooldown {
+                            scheduleNext(after: min(remaining, refreshInterval - age))
+                            return
+                        }
+                    }
+                    if age < freshnessInterval {
+                        let interval = saved.hasMonitorDetail ? refreshInterval : freshnessInterval
+                        scheduleNext(after: interval - age)
+                        return
+                    }
+                }
+            } else if let failed = lastFailureAt {
+                let age = current.timeIntervalSince(failed)
+                if age >= 0, age < failureCooldown {
+                    snapshot = saved
+                    scheduleNext(after: failureCooldown - age)
+                    return
+                }
+            }
         }
-        requestRefresh(force: true)
+        requestRefresh()
     }
 
-    func stop() {
+    /// No visible destination currently needs a read. Only an in-memory
+    /// result survives. start() checks its age and service dates before use.
+    func suspend() {
+        guard active else { return }
+        if snapshot.status != .loading {
+            suspendedSnapshot = snapshot
+        }
         active = false
         generation &+= 1
         scheduledRefresh?.cancel()
@@ -69,7 +146,15 @@ final class CodexUsageProvider {
         snapshot = .initial
     }
 
-    /// Opening the popover reuses a fresh snapshot; it does not start a new
+    /// The master switch and application teardown also forget the previous result.
+    func stop() {
+        suspend()
+        suspendedSnapshot = nil
+        consecutiveFailures = 0
+        lastFailureAt = nil
+    }
+
+    /// Opening the notch reuses a fresh snapshot; it does not start a new
     /// app-server process. A stale snapshot may request one coalesced refresh.
     func refreshOnOpen() {
         guard active else { return }
@@ -96,18 +181,17 @@ final class CodexUsageProvider {
         // A click while a valid read is already in flight is covered by that
         // read; do not queue a redundant pending pass.
         guard inFlight == nil else { return }
-        requestRefresh(force: false)
+        requestRefresh()
     }
 
-    private func requestRefresh(force: Bool) {
+    private func requestRefresh() {
         guard active else { return }
-        if inFlight != nil {
-            if !pendingRefresh { pendingRefresh = true }
-            return
-        }
         scheduledRefresh?.cancel()
         scheduledRefresh = nil
-        _ = force
+        if inFlight != nil {
+            pendingRefresh = true
+            return
+        }
         startRequest()
     }
 
@@ -126,6 +210,7 @@ final class CodexUsageProvider {
             guard let self else { return }
             let result: Result<CodexRateLimits, Error>
             do {
+                try Task.checkCancellation()
                 result = .success(try await self.readLimits())
             } catch {
                 result = .failure(error)
@@ -151,12 +236,16 @@ final class CodexUsageProvider {
             case .failure(let error):
                 consecutiveFailures += 1
                 lastFailureAt = now()
-                if snapshot.hasSuccessfulData {
+                let failure = Self.failureSnapshot(error)
+                // A transport timeout can retain its known snapshot during
+                // an active session. A rejected or unauthenticated read cannot
+                // establish that it still describes the same account.
+                if snapshot.hasSuccessfulData, failure.status == .timedOut {
                     var stale = snapshot
-                    stale.refreshErrorMessage = Self.failureMessage(error)
+                    stale.refreshErrorMessage = failure.message
                     snapshot = stale
                 } else {
-                    snapshot = Self.failureSnapshot(error)
+                    snapshot = failure
                 }
             }
         } else {
@@ -168,37 +257,32 @@ final class CodexUsageProvider {
             startRequest()
             return
         }
-        scheduleNext()
+        if scheduledRefresh == nil { scheduleNext() }
     }
 
-    private func scheduleNext() {
+    private static func serviceBoundaries(_ snapshot: CodexUsageSnapshot) -> [Date] {
+        [snapshot.fiveHour?.resetsAt, snapshot.week?.resetsAt].compactMap { $0 }
+            + snapshot.resetCredits.compactMap(\.expiresAt)
+    }
+
+    private func scheduleNext(after interval: TimeInterval? = nil) {
         scheduledRefresh?.cancel()
         let base = refreshInterval
         let backoff = min(900, base * pow(2, Double(min(consecutiveFailures, 3))))
         // A reset is a real service event, not a local percentage. If it is
         // sooner than the normal 180s cadence, refresh at that boundary; the
         // service response remains the only source of the new value.
-        let resetBoundaries = [snapshot.fiveHour?.resetsAt, snapshot.week?.resetsAt]
-            .compactMap { $0 }
-            .map { $0.timeIntervalSince(now()) }
+        let current = now()
+        let resetBoundaries = Self.serviceBoundaries(snapshot)
+            .map { $0.timeIntervalSince(current) }
             .filter { $0 > 0 }
-        let delay = resetBoundaries.min().map { min(backoff, $0) } ?? backoff
+        let nextRefresh = interval ?? backoff
+        let delay = resetBoundaries.min().map { min(nextRefresh, $0) } ?? nextRefresh
+        let token = generation
         scheduledRefresh = scheduler.schedule(after: max(1, delay)) { [weak self] in
-            self?.requestRefresh(force: true)
+            guard let self, self.generation == token else { return }
+            self.requestRefresh()
         }
-    }
-
-    private static func failureMessage(_ error: Error) -> String {
-        if let codex = error as? CodexUsageError {
-            switch codex {
-            case .missingEngine: return "未找到本机 Codex 引擎"
-            case .notSignedIn, .processExited: return "Codex 未登录或登录已失效"
-            case .timeout: return "额度读取超时"
-            case .protocolError(let message): return message
-            case .outputLimit: return "Codex 输出超过上限"
-            }
-        }
-        return error.localizedDescription
     }
 
     private static func failureSnapshot(_ error: Error) -> CodexUsageSnapshot {
@@ -222,6 +306,6 @@ extension CodexUsageSnapshot {
                   resetAvailableCount: reading.resetAvailableCount,
                   resetCredits: reading.resetCredits,
                   observedAt: now,
-                  message: reading.hasQuotaWindows ? nil : "额度数据未提供")
+                  message: reading.hasQuotaWindows ? nil : "额度数据未提供", planType: reading.planType)
     }
 }

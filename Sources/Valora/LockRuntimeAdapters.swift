@@ -204,31 +204,6 @@ final class LockAsyncScheduler: LockScheduling {
     }
 }
 
-/// Commits a geometry/content stage and reports when its SwiftUI animation has
-/// logically completed. Tests inject a manual completion; production uses the
-/// same logical-completion contract as PresentationController.
-@MainActor
-protocol LockGeometryAnimating {
-    func animate(_ changes: @escaping @MainActor () -> Void,
-                 completion: @escaping @MainActor () -> Void)
-}
-
-@MainActor
-final class LockSwiftUIGeometryAnimator: LockGeometryAnimating {
-    func animate(_ changes: @escaping @MainActor () -> Void,
-                 completion: @escaping @MainActor () -> Void) {
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let animation: Animation = reduceMotion
-            ? .easeOut(duration: 0.12)
-            : .spring(duration: 0.45, bounce: 0.2)
-        withAnimation(animation, completionCriteria: .logicallyComplete) {
-            changes()
-        } completion: {
-            MainActor.assumeIsolated { completion() }
-        }
-    }
-}
-
 /// Dedicated hosting for the real lock notch overlay. This mirrors the mature
 /// normal notch's zero-safe-area host and explicit frame, avoiding the generic
 /// music-card NSHostingView from introducing a safe-area inset.

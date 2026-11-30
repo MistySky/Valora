@@ -4,6 +4,54 @@ import XCTest
 
 @MainActor
 final class IndependentHolidayDispatchTests: XCTestCase {
+    func testDisablingHolidayReadsReleasesTheStoreWhileBaseCalendarRemainsOpen() async {
+        var enabled = true
+        var creations = 0
+        weak var currentTransport: FixtureHolidayTransport?
+        let provider = HolidayProvider(authorizationCheck: { enabled }, transportFactory: {
+            creations += 1
+            let fixture = FixtureHolidayTransport(calendars: [
+                HolidayCalendarDescriptor(id: "test", title: "中国节假日",
+                                          sourceTitle: "Fixture", isReadOnly: true)
+            ], records: [])
+            currentTransport = fixture
+            return fixture
+        })
+        let model = CalmonCalendarModel(provider: provider, readGate: { enabled })
+        model.start()
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        for _ in 0..<30 { await Task.yield() }
+        XCTAssertEqual(creations, 1)
+        XCTAssertNotNil(currentTransport)
+        enabled = false
+        model.refreshCalendarHolidays()
+        for _ in 0..<30 { await Task.yield() }
+        XCTAssertNil(currentTransport)
+        XCTAssertFalse(model.weeks.isEmpty)
+        XCTAssertFalse(provider.hasHolidayCalendar)
+        enabled = true
+        model.refreshCalendarHolidays()
+        XCTAssertEqual(creations, 2)
+        XCTAssertTrue(provider.hasHolidayCalendar)
+        model.stop()
+    }
+
+    func testCancelledUtilityQueueReadNeverEntersSystemAPI() async {
+        let queue = DispatchQueue(label: "test.valora.cancelled-read")
+        queue.suspend()
+        let task = Task {
+            await queue.readUnlessCancelled {
+                XCTFail("A cancelled read must not enter the synchronous API")
+                return 1
+            }
+        }
+        await Task.yield()
+        task.cancel()
+        queue.resume()
+        let value = await task.value
+        XCTAssertNil(value)
+    }
+
     func testHidingBeforeQueuedHolidayReadPreventsTransportCall() async {
         let transport = FixtureHolidayTransport(calendars: [
             HolidayCalendarDescriptor(id: "qa-holiday", title: "中国节假日",

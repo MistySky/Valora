@@ -61,8 +61,8 @@ final class IndependentLyricsContourTests: XCTestCase {
                 check()
                 model.lyrics = LyricsDisplayState(status: .ready, timeline: timeline)
                 check()
-                XCTAssertEqual(model.showsInlineLyrics, inline && !physical)
-                XCTAssertEqual(model.showsCompactLyrics, !inline || physical)
+                XCTAssertEqual(model.showsInlineLyrics, !physical)
+                XCTAssertEqual(model.showsCompactLyrics, physical)
                 settings.nowPlayingEnabled = false
                 XCTAssertFalse(model.reservesCompactLyricsSlot)
                 XCTAssertFalse(model.reservesInlineLyricsSlot)

@@ -32,16 +32,13 @@ final class MusicDisplayPolicyTests: XCTestCase {
         }
         let left = external("left"), right = external("right")
         let displays = [left, main, right, external("offline", active: false)]
-        let menu = SettingsDisplayCatalog.menuChoices(for: displays, forLock: true)
-        let music = SettingsDisplayCatalog.menuChoices(for: displays, forLock: false)
-        XCTAssertEqual(menu.map(\.title), music.map(\.title))
-        XCTAssertEqual(Array(menu.prefix(3).map(\.key)), ["Built-in display", "Main display", "All displays"])
-        XCTAssertEqual(LockDisplayPolicy.targets(from: displays, preference: "All displays").map(\.id), ["left", "internal", "right"])
+        let menu = SettingsDisplayCatalog.menuChoices(for: displays)
+        XCTAssertEqual(menu.map(\.key), ["Built-in display", "display:left", "display:right"])
         let keys = menu.filter { $0.title.hasPrefix("Studio Display") }
         XCTAssertEqual(keys.map(\.title), ["Studio Display (1)", "Studio Display (2)"])
         XCTAssertEqual(keys.count, 2)
         let saved = LockDisplayPolicy.selectionKey(for: right)
-        let reconnected = SettingsDisplayCatalog.menuChoices(for: [right], forLock: false, selection: saved)
+        let reconnected = SettingsDisplayCatalog.menuChoices(for: [right])
         XCTAssertEqual(reconnected.last?.key, saved)
         XCTAssertEqual(reconnected.last?.title, "Studio Display")
         XCTAssertEqual(LockDisplayPolicy.select(from: displays, preference: keys.last?.key ?? "")?.id, right.id)
@@ -50,28 +47,24 @@ final class MusicDisplayPolicyTests: XCTestCase {
         XCTAssertEqual(LockDisplayPolicy.select(from: [left, main], preference: LockDisplayPolicy.selectionKey(for: right))?.id, main.id)
     }
 
-    func testReopenedDisplayMenuHasItsFinalIconAndTitleBeforeAnyRefresh() {
+    func testDisconnectSavesBuiltInAndReconnectKeepsItSelected() {
+        let suite = "valora.display-selection.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let builtIn = display("internal", builtIn: true)
         let external = display("external")
-        let screens = [external, builtIn]
-        let automatic = LockMusicPreferences.automaticDisplay
-        let fixed = LockDisplayPolicy.selectionKey(for: external)
-        for (forLock, stored, icon, title) in [
-            (true, automatic, "laptopcomputer", "内建显示器"),
-            (true, fixed, "display", external.name),
-            (false, "All displays", "display.2", "全部显示器")
-        ] {
-            let menu = SettingsDisplayMenu(forLock: forLock, selection: stored, displays: screens)
-            let key = menu.displayedSelection(stored)
-            XCTAssertEqual(SettingsDisplayCatalog.symbol(for: key), icon)
-            XCTAssertEqual(menu.choices.first { $0.key == key }?.title, title)
-            menu.refresh(selection: stored, displays: screens)
-            XCTAssertEqual(menu.displayedSelection(stored), key)
-        }
-        let menu = SettingsDisplayMenu(forLock: true, selection: automatic, displays: [external])
-        XCTAssertEqual(menu.displayedSelection(automatic), "Main display")
-        menu.refresh(selection: automatic, displays: screens)
-        XCTAssertEqual(menu.displayedSelection(automatic), "Built-in display")
+        // Simulate an older version that persisted a display name.
+        defaults.set(["showOnDisplay": external.name], forKey: "referenceSettingsUI")
+        let draft = SettingsDraft(defaults: defaults)
+        draft.reconcileDisplaySelection(in: [external, builtIn])
+        XCTAssertEqual(draft.value("showOnDisplay", ""), "display:external")
+        draft.reconcileDisplaySelection(in: [])
+        XCTAssertEqual(draft.value("showOnDisplay", ""), "display:external")
+        draft.reconcileDisplaySelection(in: [builtIn])
+        draft.reconcileDisplaySelection(in: [external, builtIn])
+        let reopened = RevivalSettings(defaults: defaults)
+        XCTAssertEqual(reopened.selectedDisplay, "Built-in display")
+        XCTAssertEqual(reopened.lockPreferences.display, reopened.selectedDisplay)
     }
 
     func testLockPrefersOnlineBuiltInEvenWhenExternalIsMain() {
@@ -127,28 +120,27 @@ final class MusicDisplayPolicyTests: XCTestCase {
         defaults.set(["showLyrics": true, "inlineLyrics": false], forKey: "referenceSettingsUI")
         settings.reloadPreferences()
         model.inlineLyricsDisplayEligible = true
-        XCTAssertFalse(model.showsInlineLyrics)
-        XCTAssertTrue(model.showsCompactLyrics)
+        XCTAssertTrue(model.showsInlineLyrics)
+        XCTAssertFalse(model.showsCompactLyrics)
         XCTAssertTrue(model.showsLyricsInExpanded)
     }
 
-    func testGeneralOnlyContainsApplicationControls() throws {
+    func testGeneralOwnsTheSingleDisplayAndHoverControls() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(contentsOf: root.appendingPathComponent("Sources/Valora/SettingsView.swift"), encoding: .utf8)
         let start = try XCTUnwrap(source.range(of: "private var general:"))
-        let end = try XCTUnwrap(source.range(of: "private var musicDisplaySettings:"))
+        let end = try XCTUnwrap(source.range(of: "private var lockScreen:"))
         let general = String(source[start.lowerBound..<end.lowerBound])
         XCTAssertTrue(general.contains("Launch at login"))
         XCTAssertTrue(general.contains("showApplicationMenuBarIcon"))
-        for key in ["forceSimulatedNotch", "showOnDisplay", "hoverEnabled", "inlineLyrics"] {
-            XCTAssertFalse(general.contains(key))
+        for key in ["forceSimulatedNotch", "showOnDisplay", "hoverEnabled"] {
+            XCTAssertTrue(general.contains(key))
         }
-        XCTAssertTrue(source.contains("musicDisplaySettings\n"))
-        XCTAssertFalse(MusicPreferences().inlineLyrics)
+        XCTAssertFalse(source.contains("musicDisplaySettings"))
     }
 
-    func testLyricsSettingsIsASiblingCardWithConditionalSubrows() throws {
+    func testLyricsSettingsHasTwoIndependentSwitches() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(contentsOf: root.appendingPathComponent("Sources/Valora/SettingsView.swift"), encoding: .utf8)
@@ -160,9 +152,9 @@ final class MusicDisplayPolicyTests: XCTestCase {
         XCTAssertTrue(music.contains("lyricsSettings\n"))
         XCTAssertFalse(music.contains("Show lyrics"))
         XCTAssertFalse(music.contains("Inline lyrics"))
-        XCTAssertTrue(lyrics.contains("toggle(\"Lyrics\", \"showLyrics\")"))
-        XCTAssertTrue(lyrics.contains("if draft.value(\"showLyrics\", false)"))
-        XCTAssertTrue(lyrics.contains("toggle(\"Inline lyrics\", \"inlineLyrics\")"))
+        XCTAssertTrue(lyrics.contains("toggle(\"刘海屏歌词\", \"showLyrics\")"))
+        XCTAssertFalse(lyrics.contains("if draft.value(\"showLyrics\", false)"))
+        XCTAssertFalse(lyrics.contains("toggle(\"Inline lyrics\", \"inlineLyrics\")"))
         XCTAssertTrue(lyrics.contains("toggle(\"Lock screen lyrics\", \"lockScreenLyrics\")"))
         XCTAssertLessThan(lyricsStart.lowerBound, aboutStart.lowerBound)
     }
@@ -187,7 +179,6 @@ final class MusicDisplayPolicyTests: XCTestCase {
         settings.reloadPreferences()
         controller.mediaMetadataChanged()
         try await Task.sleep(for: .milliseconds(30))
-        XCTAssertTrue(RevivalSettings(defaults: defaults).musicPreferences.inlineLyrics)
         XCTAssertEqual(model.lyrics.timeline, timeline)
         let count = await provider.count
         XCTAssertEqual(count, 1, "position changes must reuse the loaded timeline")

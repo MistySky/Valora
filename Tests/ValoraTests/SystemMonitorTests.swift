@@ -124,6 +124,21 @@ final class SystemMonitorTests: XCTestCase {
         }
     }
 
+    func testStoppingBeforeQueuedSampleReleasesSingleFlightAndDoesNotPublish() {
+        let queue = DispatchQueue(label: "test.valora.monitor-stop-before-read")
+        queue.suspend()
+        let monitor = SystemMonitor(sampleQueue: queue)
+        monitor.start()
+        monitor.stop()
+        queue.resume()
+        waitUntilIdle(monitor)
+        XCTAssertFalse(monitor.isSampling)
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertEqual(monitor.sampleCompletionCount, 0)
+        XCTAssertEqual(monitor.staleSampleDiscardCount, 1)
+        XCTAssertEqual(monitor.snapshot.timestamp, .distantPast)
+    }
+
     func testStaleApplicationSampleAfterPanelCloseIsDiscarded() {
         let reader = GatedReader()
         let monitor = SystemMonitor(reader: reader)

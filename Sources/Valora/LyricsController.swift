@@ -19,7 +19,8 @@ final class LyricsController {
     /// surface comes back; failures and timeouts never auto-retry.
     private var interruptedIdentity: LyricsTrackIdentity?
     private var started = false
-    private var subscriptions = Set<AnyCancellable>()
+    private var demandSubscription: AnyCancellable?
+    private var metadataSubscription: AnyCancellable?
 
     init(model: AppModel, provider: any LyricsProviding,
          budget: TimeInterval = 3) {
@@ -31,50 +32,46 @@ final class LyricsController {
     func start() {
         guard !started else { return }
         started = true
-        Publishers.MergeMany(
-            model.$title.map { _ in () }.eraseToAnyPublisher(),
-            model.$artist.map { _ in () }.eraseToAnyPublisher(),
-            model.$album.map { _ in () }.eraseToAnyPublisher(),
-            model.$duration.map { _ in () }.eraseToAnyPublisher(),
-            model.$mediaIdle.map { _ in () }.eraseToAnyPublisher(),
-            model.$frontmostBundleIdentifier.map { _ in () }.eraseToAnyPublisher(),
-            model.$mediaBundleIdentifier.map { _ in () }.eraseToAnyPublisher()
-        ).sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.update() }
+        demandSubscription = Publishers.MergeMany(
+            model.settings.$musicPreferences.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$nowPlayingEnabled.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$lockPreferences.map(\.enabled).removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$showNotch.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.$screenHidden.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.$notchSurfaceOnScreen.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.$lockMusicCardVisible.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.$isSessionLocked.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.$lockIndicator.map(\.isLocking).removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reconcileDemand() }
+        reconcileDemand()
+    }
+
+    private func reconcileDemand() {
+        guard started else { return }
+        if model.settings.nowPlayingEnabled && (desktopCanShowLyrics || lockNeedsLyrics) {
+            if metadataSubscription == nil {
+                metadataSubscription = Publishers.MergeMany(
+                    model.$title.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$artist.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$album.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$duration.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$mediaIdle.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$frontmostBundleIdentifier.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                    model.$mediaBundleIdentifier.dropFirst().map { _ in () }.eraseToAnyPublisher()
+                ).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.mediaMetadataChanged() }
             }
-        }.store(in: &subscriptions)
-        model.settings.$musicPreferences.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.update() }
-            }
-        }.store(in: &subscriptions)
-        model.settings.$nowPlayingEnabled.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.update() }
-            }
-        }.store(in: &subscriptions)
-        model.settings.$showNotch.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.visibilityChanged() }
-            }
-        }.store(in: &subscriptions)
-        model.$lockMusicCardVisible.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.update() }
-            }
-        }.store(in: &subscriptions)
-        model.$screenHidden.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.visibilityChanged() }
-            }
-        }.store(in: &subscriptions)
+        } else {
+            metadataSubscription = nil
+        }
         update()
     }
 
     /// Called synchronously after the media controller has written a complete
     /// metadata snapshot, so old lyrics do not survive a track change frame.
-    func mediaMetadataChanged() { update() }
+    func mediaMetadataChanged() {
+        guard metadataSubscription != nil else { return }
+        update()
+    }
 
     /// Isolated QA seam: reports whether this controller still owns a running
     /// request. It does not expose or retain the task itself.
@@ -83,34 +80,41 @@ final class LyricsController {
     /// Any surface that actually shows lyrics: the notch player, or the real lock
     /// music card. The lock card must not depend on the desktop surface, display
     /// selection, simulated-notch settings or the notch being on screen.
-    private var surfaceNeedsLyrics: Bool {
-        let notch = model.settings.showNotch && !model.screenHidden && model.showsMusicActivity
-        let lock = model.lockMusicCardVisible
-            && model.settings.musicPreferences.showsLockScreenLyrics
-        return notch || lock
+    private var desktopCanShowLyrics: Bool {
+        model.settings.musicPreferences.showLyrics && model.settings.showNotch && !model.screenHidden
+            && model.notchSurfaceOnScreen && (!model.isSessionLocked || model.isLockTransitioning)
     }
 
-    private func visibilityChanged() {
-        // `update()` owns the cancel/retain decision for both surfaces, so a
-        // hidden desktop no longer cancels a visible lock card's request.
-        update()
+    private var lockNeedsLyrics: Bool {
+        model.settings.lockPreferences.enabled && model.settings.musicPreferences.showsLockScreenLyrics
+            && model.lockMusicCardVisible
+    }
+
+    private var surfaceNeedsLyrics: Bool {
+        model.settings.nowPlayingEnabled && ((desktopCanShowLyrics && model.showsMusicActivity) || lockNeedsLyrics)
     }
 
     func cancel() {
+        started = false
+        demandSubscription = nil
+        metadataSubscription = nil
+        clearLyrics()
+    }
+
+    private func clearLyrics() {
         cancelCurrentTask()
         generation &+= 1
         currentIdentity = nil
         interruptedIdentity = nil
-        model.lyrics = LyricsDisplayState()
+        if model.lyrics != LyricsDisplayState() { model.lyrics = LyricsDisplayState() }
     }
 
     private func update() {
-        let enabled = model.settings.nowPlayingEnabled && model.settings.musicPreferences.showLyrics
+        let preferences = model.settings.musicPreferences
+        let enabled = model.settings.nowPlayingEnabled && (preferences.showLyrics ||
+            (preferences.lockScreenLyrics && model.settings.lockPreferences.enabled))
         guard enabled, model.hasTrack else {
-            cancelCurrentTask()
-            generation &+= 1
-            currentIdentity = nil
-            model.lyrics = LyricsDisplayState()
+            clearLyrics()
             return
         }
         // No surface showing lyrics: never start a request, and cancel any
@@ -148,12 +152,15 @@ final class LyricsController {
         model.lyrics = LyricsDisplayState(status: .loading, identity: identity)
         taskRunning = true
         task = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             defer {
                 if self.generation == token { self.taskRunning = false }
             }
             do {
-                let providerTask = Task { try await self.provider.lyrics(for: request) }
+                let providerTask = Task {
+                    try Task.checkCancellation()
+                    return try await self.provider.lyrics(for: request)
+                }
                 let timeoutTask = Task { () throws -> LyricsFetchResult in
                     try await Task.sleep(nanoseconds: UInt64(max(0, self.budget) * 1_000_000_000))
                     throw LyricsFetchError.timedOut
@@ -168,8 +175,6 @@ final class LyricsController {
                 }
                 guard !Task.isCancelled, self.generation == token,
                       self.currentIdentity == identity,
-                      self.model.settings.nowPlayingEnabled,
-                      self.model.settings.musicPreferences.showLyrics,
                       self.surfaceNeedsLyrics else { return }
                 switch result {
                 case .timed(let timeline), .wordTimed(let timeline):
@@ -187,7 +192,6 @@ final class LyricsController {
             } catch {
                 guard !Task.isCancelled, self.generation == token,
                       self.currentIdentity == identity,
-                      self.model.settings.musicPreferences.showLyrics,
                       self.surfaceNeedsLyrics else { return }
                 self.model.lyrics = LyricsDisplayState(status: .unavailable, identity: identity)
             }

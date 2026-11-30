@@ -117,7 +117,10 @@ final class MediaController {
         // sample; the same holds when the surface goes away (the anchor is
         // republished so the low-frequency cadence starts from a known value).
         Publishers.Merge(
-            model.$presentation.map(\.retainsExpandedContent).removeDuplicates().eraseToAnyPublisher(),
+            model.$presentation.map(\.retainsExpandedContent)
+                .combineLatest(model.$expandedShowsMonitor)
+                .map { retained, monitor in retained && !monitor }
+                .removeDuplicates().eraseToAnyPublisher(),
             model.$lockMusicCardVisible.removeDuplicates().eraseToAnyPublisher()
         ).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.publishProgressNow() }
@@ -185,7 +188,7 @@ final class MediaController {
     /// (still mounted while expanding/collapsing) or the lock music card. The
     /// compact strip has no elapsed-dependent content.
     private var progressSurfaceVisible: Bool {
-        model.presentation.retainsExpandedContent || model.lockMusicCardVisible
+        (model.presentation.retainsExpandedContent && !model.expandedShowsMonitor) || model.lockMusicCardVisible
     }
 
     private func publishProgressNow() {
@@ -300,7 +303,7 @@ final class MediaController {
         commandGeneration &+= 1
         seekGeneration &+= 1
         pendingSeek = nil
-        model.presenter.cancelPeek(reset: true)
+        model.presenter.mediaSessionWillEnd()
         systemSnapshot = nil
         timeline = SystemMediaTimeline()
         lyricsTimeline = SystemMediaTimeline(for: .lyrics)

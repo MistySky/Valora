@@ -60,10 +60,8 @@ struct SettingsToggleRow: View {
     var symbol: String? = nil
     var badge: SettingsPage? = nil
     var blocked = false
-    var info: String? = nil
     var sound = false
     var onAccessory: (() -> Void)? = nil
-    @State private var showInfo = false
     @Environment(\.controlActiveState) private var active
     var body: some View {
         HStack(spacing: 8) {
@@ -71,10 +69,6 @@ struct SettingsToggleRow: View {
             else if let symbol { Image(systemName: symbol).font(.system(size: 15)).foregroundStyle(value && active != .inactive ? Color.accentColor : Color.secondary).frame(width: 18) }
             Text(SettingsText.localized(title)).fixedSize(horizontal: true, vertical: false)
             if sound { Button { onAccessory?() } label: { Image(systemName: "play.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).accessibilityLabel("预览：\(SettingsText.localized(title))") }
-            if let info {
-                Button { showInfo.toggle() } label: { Image(systemName: "info.circle").font(.system(size: 12)).foregroundStyle(.secondary) }
-                    .buttonStyle(.plain).accessibilityLabel("查看说明").popover(isPresented: $showInfo) { Text(SettingsText.localized(info)).font(.system(size: 12)).padding(14).frame(width: 250) }
-            }
             Spacer(minLength: 2)
             if blocked {
                 // The hand is a status marker only. The switch below is the

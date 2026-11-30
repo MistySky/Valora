@@ -16,7 +16,7 @@ public enum LockGlassIntensity {
 /// Selected lock-screen policy. Battery/focus/keep-awake are intentionally
 /// absent. The card observes its glass intensity separately from this policy.
 public struct LockMusicPreferences: Equatable, Sendable {
-    public static let displayKey = "lockScreenDisplay"
+    public static let displayKey = "showOnDisplay"
     public static let automaticDisplay = "Automatic"
     public var display: String
     public var enabled: Bool

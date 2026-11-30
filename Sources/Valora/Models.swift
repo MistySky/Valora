@@ -14,12 +14,16 @@ struct AudioDevice: Identifiable, Equatable, Sendable {
     var isAirPods: Bool
     var modelUID = ""
     var rawColorID: Int? = nil
-    /// Charging-case percentage reported by the system; nil when unavailable.
-    /// Max has no case and leaves this nil.
+    /// Raw in a native snapshot, last known nonzero reading in the connected model.
     var caseBattery: Int? = nil
     /// Bluetooth PnP identifiers; preferred over the CoreAudio model UID.
     var productID: UInt16? = nil
     var vendorID: UInt16? = nil
+
+    var nonzeroCaseBattery: Int? {
+        guard let caseBattery, (1...100).contains(caseBattery) else { return nil }
+        return caseBattery
+    }
 
     /// 0 is a real measured battery value; nil means unavailable/invalid.
     var battery: Int? {
@@ -71,6 +75,7 @@ final class RevivalSettings: ObservableObject {
     @Published private(set) var lockPreferences: LockMusicPreferences
     @Published private(set) var lockGlassIntensity: Double
     @Published private(set) var hideFromScreenCapture = false
+    @Published private(set) var codexUsageEnabled: Bool
     @Published private(set) var selectedDisplay: String
     @Published private(set) var hideWhileInFullscreen = true
     @Published private(set) var hideWhileInMissionControl = true
@@ -95,6 +100,7 @@ final class RevivalSettings: ObservableObject {
         connectivityPreferences = ConnectivityPreferences(values: values)
         lockPreferences = LockMusicPreferences(values: values)
         lockGlassIntensity = LockGlassIntensity.normalized(values[LockGlassIntensity.key])
+        codexUsageEnabled = values["enableCodexUsage"] as? Bool ?? false
         selectedDisplay = values["showOnDisplay"] as? String ?? "Main display"
         showNotch = defaults.object(forKey: "showNotch") as? Bool ?? true
         hoverEnabled = defaults.object(forKey: "hoverEnabled") as? Bool ?? false
@@ -130,6 +136,8 @@ final class RevivalSettings: ObservableObject {
         if lock != lockPreferences { lockPreferences = lock }
         let intensity = LockGlassIntensity.normalized(values[LockGlassIntensity.key])
         if intensity != lockGlassIntensity { lockGlassIntensity = intensity }
+        let quotaEnabled = values["enableCodexUsage"] as? Bool ?? false
+        if codexUsageEnabled != quotaEnabled { codexUsageEnabled = quotaEnabled }
         let display = values["showOnDisplay"] as? String ?? "Main display"
         if display != selectedDisplay { selectedDisplay = display }
         let rawHoverDelay = (values["hoverDelay"] as? NSNumber)?.doubleValue ?? 0
@@ -228,7 +236,9 @@ final class AppModel: ObservableObject {
     @Published var output = AudioOutputState()
     @Published var showsOutputVolume = false
     @Published var isPointerInside = false
+    @Published var expandedShowsMonitor = false
     @Published var mediaIdle = MediaIdleState()
+    @Published var compactMusicRetraction: UUID?
     @Published var songPeek = SongPeekState()
     /// Monotonic content revision for the native lyric adapter. It is not
     /// published separately; the existing lyrics publication already updates
@@ -259,6 +269,7 @@ final class AppModel: ObservableObject {
     @Published var previewMode = false
     @Published var notchGeometry = NotchGeometry.calculate(screenWidth:1728,safeAreaTop:32,auxiliaryLeftWidth:771.5,auxiliaryRightWidth:771.5,menuBarHeight:32,simulated:false)
     var nativeNotchSize: CGSize { notchGeometry.compact }
+    @Published var codexUsage: CodexUsageProvider?
     var media: MediaController!
     var audio: AudioOutputController!
     var lyricsController: LyricsController?
@@ -284,6 +295,36 @@ final class AppModel: ObservableObject {
     init(settings: RevivalSettings) { self.settings = settings }
 
     var expandedSize: CGSize { notchGeometry.expanded }
+    // The expanded lyric row is 32pt tall with 8pt of player stack spacing.
+    var expandedLyricsHeightAddition: CGFloat { showsLyricsInExpanded ? 40 : 0 }
+
+    var hasIdleStatusLocation: Bool {
+        return !notchGeometry.hasPhysicalNotch && !isSessionLocked && !isLockStage
+            && (settings.codexUsageEnabled || settings.bluetoothEnabled)
+    }
+
+    var expandedQuotaSnapshot: CodexUsageSnapshot? {
+        guard settings.codexUsageEnabled,
+              let snapshot = codexUsage?.snapshot, snapshot.hasMonitorDetail else { return nil }
+        return snapshot
+    }
+
+    var expandedMonitorDevice: AudioDevice? {
+        guard settings.bluetoothEnabled else { return nil }
+        return DeviceBatteryRow.connectedHeadphones(devices)
+    }
+
+    var hasExpandedMonitorContent: Bool {
+        !isSessionLocked && !isLockStage && (expandedQuotaSnapshot != nil || expandedMonitorDevice != nil)
+    }
+
+    /// A newly exposed monitor-only notch can open while its first quota read is pending.
+    var canOpenExpandedMonitor: Bool {
+        if hasExpandedMonitorContent { return true }
+        guard !isSessionLocked, !isLockStage, settings.codexUsageEnabled else { return false }
+        guard let snapshot = codexUsage?.snapshot else { return true }
+        return snapshot.status == .loading || (snapshot.status == .unavailable && snapshot.message == nil)
+    }
 
     var requestedExpansionActivity: ExpandedActivity {
         settings.nowPlayingEnabled && hasTrack ? .nowPlaying : .none
@@ -322,9 +363,8 @@ final class AppModel: ObservableObject {
             quickPeek: (showsLockActivity || isLockTransitioning || neutral) ? .none
                 : ((connectionToast == nil && ((!settings.musicPreferences.showLyrics && songPeek.visible) || reservesCompactLyricsSlot)) ? .playing : .none),
             tuning: .zero)
-        if expandedForMetrics, showsLyricsInExpanded {
-            // 32pt lyric row plus the existing 8pt player stack spacing.
-            return CGSize(width: size.width, height: size.height + 40)
+        if expandedForMetrics {
+            return CGSize(width: size.width, height: size.height + expandedLyricsHeightAddition)
         }
         if !lockStage, !expandedForMetrics, reservesInlineLyricsSlot {
             return CGSize(width: size.width + inlineLyricsWidthAddition, height: size.height)
@@ -365,7 +405,7 @@ final class AppModel: ObservableObject {
             && settings.showNotch && !screenHidden && connectionToast == nil
     }
     var usesInlineLyrics: Bool {
-        settings.musicPreferences.inlineLyrics && inlineLyricsDisplayEligible && !notchGeometry.hasPhysicalNotch
+        inlineLyricsDisplayEligible && !notchGeometry.hasPhysicalNotch
     }
     var showsInlineLyrics: Bool { compactLyricsVisible && usesInlineLyrics }
     /// The compact/inline lyric slot is a presentation geometry decision, not

@@ -2,6 +2,37 @@ import AppKit
 import SwiftUI
 import ReferenceCore
 
+@MainActor
+enum CompactNotchMotion {
+    static var appearance: Animation {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? .easeOut(duration: 0.12) : .spring(duration: 0.35, bounce: -0.2)
+    }
+}
+
+/// Desktop music and the lock badge return to the base contour with the same spring.
+@MainActor
+protocol NotchRetractionAnimating {
+    func animate(_ changes: @escaping @MainActor () -> Void,
+                 completion: @escaping @MainActor () -> Void)
+}
+
+@MainActor
+final class SwiftUINotchRetractionAnimator: NotchRetractionAnimating {
+    func animate(_ changes: @escaping @MainActor () -> Void,
+                 completion: @escaping @MainActor () -> Void) {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let animation: Animation = reduceMotion
+            ? .easeOut(duration: 0.12)
+            : .spring(duration: 0.45, bounce: 0.2)
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            changes()
+        } completion: {
+            MainActor.assumeIsolated { completion() }
+        }
+    }
+}
+
 /// All expansion entry points share one generation and cancellable task group.
 /// Blur/luminance lifecycle is retained here; the original backdrop renderer is
 /// still pending and is not approximated with a generic material.
@@ -13,7 +44,12 @@ final class PresentationController {
     private var peekTask: Task<Void, Never>?
     private var tasks: [Task<Void, Never>] = []
     private var collapseCompletions: [() -> Void] = []
-    init(_ model: AppModel) { self.model = model }
+    private let retractionAnimator: any NotchRetractionAnimating
+
+    init(_ model: AppModel, retractionAnimator: any NotchRetractionAnimating = SwiftUINotchRetractionAnimator()) {
+        self.model = model
+        self.retractionAnimator = retractionAnimator
+    }
 
     func trackChanged(identity: String?) {
         // Final V0012 behavior: with lyrics enabled the small row belongs to
@@ -52,11 +88,30 @@ final class PresentationController {
     /// Changing the input invalidates the old task before starting another one.
     func mediaStateChanged() {
         let identity = model.hasTrack ? [model.mediaBundleIdentifier,model.title,model.artist,model.album].joined(separator:"\u{0}") : nil
-        let input = MediaIdleState.Input(identity:identity,playing:model.playing,
+        updateMediaState(identity: identity, playing: model.playing)
+    }
+
+    /// Retire the visible wings while the old title and geometry still describe them.
+    func mediaSessionWillEnd() {
+        if showsCompactMusicWings {
+            updateMediaState(identity: nil, playing: false, resetPeek: true)
+        } else {
+            cancelPeek(reset: true)
+        }
+    }
+
+    private var showsCompactMusicWings: Bool {
+        model.showsMusicActivity && model.presentation.phase == .collapsed
+            && !model.isLockStage && model.connectionToast == nil && model.notchSurfaceOnScreen
+    }
+
+    private func updateMediaState(identity: String?, playing: Bool, resetPeek: Bool = false) {
+        let input = MediaIdleState.Input(identity:identity,playing:playing,
             enabled:model.settings.nowPlayingEnabled,pointerInside:model.isPointerInside,
             outputNotification:false,duration:model.settings.musicPreferences.idleDuration)
         var state = model.mediaIdle
         guard state.update(input) else {
+            if resetPeek { cancelPeek(reset: true) }
             // A screen/geometry reset may have canceled the task without
             // changing the shared media input. Re-arm only when no deadline is
             // running; identical metadata polls never move an active deadline.
@@ -67,7 +122,12 @@ final class PresentationController {
             return
         }
         idleTask?.cancel(); idleTask = nil; idleDeadline = nil
-        withAnimation(idleAnimation) { model.mediaIdle = state }
+        if state.visible {
+            if model.compactMusicRetraction != nil { model.compactMusicRetraction = nil }
+            withAnimation(CompactNotchMotion.appearance) { model.mediaIdle = state }
+        } else {
+            retireMusicActivity(state, resetPeek: resetPeek)
+        }
         guard state.pending else { return }
         scheduleIdle(after: input.duration, token: state.generation)
     }
@@ -88,17 +148,33 @@ final class PresentationController {
             var current = self.model.mediaIdle
             guard current.expire(generation: token) else { return }
             self.idleDeadline = nil
-            self.cancelPeek()
-            withAnimation(self.idleAnimation) { self.model.mediaIdle = current }
+            self.idleTask = nil
+            self.retireMusicActivity(current, resetPeek: false)
         }
     }
 
-    private var idleAnimation: Animation {
-        reducedMotion ? .easeOut(duration:0.12) : .spring(duration:0.35,bounce:-0.2)
+    private func retireMusicActivity(_ state: MediaIdleState, resetPeek: Bool) {
+        guard showsCompactMusicWings else {
+            if resetPeek || model.songPeek.visible { cancelPeek(reset: resetPeek) }
+            withAnimation(CompactNotchMotion.appearance) { model.mediaIdle = state }
+            return
+        }
+        peekTask?.cancel()
+        peekTask = nil
+        let token = UUID()
+        retractionAnimator.animate({ [model] in
+            model.compactMusicRetraction = token
+            if resetPeek { model.songPeek.reset() } else { model.songPeek.cancel() }
+            model.mediaIdle = state
+        }, completion: { [weak model] in
+            guard let model, model.compactMusicRetraction == token else { return }
+            model.compactMusicRetraction = nil
+        })
     }
 
     func musicVisibilityChanged() {
         mediaStateChanged()
+        reconcileExpandedPage()
         if model.sourceActivityHidden || !model.settings.nowPlayingEnabled {
             cancelPeek()
         } else if !model.settings.quickPeekEnabled || !model.settings.peekWhenSongChanges {
@@ -130,9 +206,34 @@ final class PresentationController {
     }
 
     func expand() {
+        guard !model.expanded, !model.isSessionLocked, !model.isLockStage else { return }
+        let canOpenMonitor = model.canOpenExpandedMonitor
+        guard model.canExpandActivity || canOpenMonitor
+                || (model.settings.nowPlayingEnabled && model.hasIdleStatusLocation) else { return }
         cancelPeek()
-        guard model.canExpandActivity else { return }
+        let opensMonitor = !model.settings.nowPlayingEnabled && canOpenMonitor
+        if model.expandedShowsMonitor != opensMonitor { model.expandedShowsMonitor = opensMonitor }
         setExpanded(true)
+    }
+
+    func expandOnHover() {
+        guard model.canExpandActivity || model.canOpenExpandedMonitor else { return }
+        expand()
+    }
+
+    func openExpandedMonitor() {
+        guard model.expanded, !model.expandedShowsMonitor, model.hasExpandedMonitorContent else { return }
+        model.expandedShowsMonitor = true
+    }
+
+    func reconcileExpandedPage() {
+        guard model.expanded, !model.isSessionLocked, !model.isLockStage else { return }
+        if model.expandedShowsMonitor && !model.canOpenExpandedMonitor {
+            if model.settings.nowPlayingEnabled { model.expandedShowsMonitor = false }
+            else { collapse() }
+        } else if !model.settings.nowPlayingEnabled && !model.expandedShowsMonitor && model.canOpenExpandedMonitor {
+            model.expandedShowsMonitor = true
+        }
     }
 
     func collapse(completion: (() -> Void)? = nil) {
@@ -159,7 +260,9 @@ final class PresentationController {
         collapseCompletions.removeAll()
         model.pinned = false
         model.showsOutputVolume = false
+        if model.compactMusicRetraction != nil { model.compactMusicRetraction = nil }
         model.presentation = NotchTransitionState()
+        model.expandedShowsMonitor = false
         model.songPeek.reset()
         model.isPointerInside = false
         if model.mediaIdle.pending {
@@ -222,7 +325,10 @@ final class PresentationController {
             } completion: { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.model.presentation.generation == token else { return }
-                    self.withoutAnimation { self.model.presentation.complete(generation: token) }
+                    self.withoutAnimation {
+                        self.model.presentation.complete(generation: token)
+                        if self.model.expandedShowsMonitor { self.model.expandedShowsMonitor = false }
+                    }
                     let callbacks = self.collapseCompletions
                     self.collapseCompletions.removeAll()
                     callbacks.forEach { $0() }

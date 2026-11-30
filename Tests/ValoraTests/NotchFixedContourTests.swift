@@ -110,6 +110,37 @@ final class NotchFixedContourTests: XCTestCase {
         XCTAssertEqual(model.visibleSize, baseline)
     }
 
+    func testMonitorAndPlayerShareTheExpandedLyricAndVolumeFootprint() {
+        let (model, settings, defaults) = makeModel(eligible: true)
+        model.lyrics = LyricsDisplayState(status: .ready, timeline: timeline(["歌词"]), identity: nil)
+        _ = model.presentation.begin(expanding: true)
+
+        func checkSwitch(lyricHeight: CGFloat) {
+            model.expandedShowsMonitor = true
+            let monitorSize = model.visibleSize
+            let monitorBounds = pathBounds(model)
+            XCTAssertEqual(monitorSize.height, model.expandedSize.height + lyricHeight)
+            model.expandedShowsMonitor = false
+            XCTAssertEqual(model.visibleSize, monitorSize)
+            XCTAssertEqual(pathBounds(model), monitorBounds)
+        }
+
+        checkSwitch(lyricHeight: 40)
+        model.showsOutputVolume = true
+        XCTAssertEqual(model.visibleSize.height, model.expandedSize.height + 40 + 32)
+        model.expandedShowsMonitor = true
+        XCTAssertEqual(model.visibleSize.height, model.expandedSize.height + 40 + 32)
+        model.showsOutputVolume = false
+
+        defaults.set(["showLyrics": false], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        checkSwitch(lyricHeight: 0)
+        defaults.set(["showLyrics": true], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        model.lyrics = LyricsDisplayState(status: .loading, identity: nil)
+        checkSwitch(lyricHeight: 0)
+    }
+
     func testExplicitSettingsAndSurfaceChangesStillChangeGeometry() {
         let (model, settings, defaults) = makeModel()
         settings.forceSimulatedNotch = true

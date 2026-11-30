@@ -4,6 +4,34 @@ import XCTest
 
 @MainActor
 final class DisplayPowerMonitorTests: XCTestCase {
+    func testMusicAndQuotaShareDisplayObservationUntilBothAreOff() throws {
+        let suite = "valora.display-power." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = RevivalSettings(defaults: defaults)
+        settings.nowPlayingEnabled = false
+        var reads = 0
+        var cancellations = 0
+        let power = DisplayPowerMonitor(readAllDisplaysAsleep: { reads += 1; return false },
+                                        observeChanges: { _ in { cancellations += 1 } })
+        let binding = power.followSettings(settings)
+        defer { binding.cancel() }
+        XCTAssertEqual(reads, 0)
+        settings.nowPlayingEnabled = true
+        XCTAssertEqual(reads, 1)
+        defaults.set(["enableCodexUsage": true], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        settings.nowPlayingEnabled = false
+        power.refresh()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(cancellations, 0)
+        defaults.set(["enableCodexUsage": false], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        power.refresh()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(cancellations, 1)
+    }
+
     private func allAsleep(_ states: [Bool], announcedCount: UInt32? = nil,
                            failingList: Bool = false) -> Bool {
         DisplayPowerMonitor.readDisplaySleep(online: { capacity, displays, count in

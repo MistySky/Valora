@@ -50,7 +50,7 @@ final class LockLyricsTrackChangeTests: XCTestCase {
     /// The reported bug: locked + track change used to clear the timeline and
     /// never request the new song because `showsMusicActivity` is false.
     func testLockedTrackChangeRequestsTheNewSongAndShowsLyrics() async {
-        let (model, _, suite) = makeModel()
+        let (model, _, suite) = makeModel(showLyrics: false, lockScreenLyrics: true)
         defer { cleanup(suite) }
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider, budget: 2)
@@ -208,6 +208,30 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertEqual(provider.count, count)
         controller.cancel()
+    }
+
+    func testLockOnlyLyricsStopWithTheLockModuleAndResumeOnTheCurrentTrack() async throws {
+        let (model, settings, suite) = makeModel(showLyrics: false, lockScreenLyrics: true)
+        defer { cleanup(suite) }
+        let provider = RecordingLyricsProvider()
+        let controller = LyricsController(model: model, provider: provider)
+        model.lockMusicCardVisible = true
+        let draft = SettingsDraft(defaults: settings.defaults)
+        let lock = draft.binding("enableLockScreen", true)
+        lock.wrappedValue = false
+        settings.reloadPreferences()
+        controller.start()
+        defer { controller.cancel() }
+        model.title = "B"
+        controller.mediaMetadataChanged()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(provider.count, 0)
+        XCTAssertFalse(controller.verificationTaskIsActive)
+        lock.wrappedValue = true
+        settings.reloadPreferences()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-B")
+        XCTAssertEqual(provider.count, 1)
     }
 
     /// Negative case: a timed-out load must not be treated as "interrupted".

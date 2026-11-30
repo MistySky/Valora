@@ -12,7 +12,6 @@ public struct MusicPreferences: Equatable, Sendable {
     public var idleDuration: Double
     public var hideSongTitleExtras: Bool
     public var showLyrics: Bool
-    public var inlineLyrics: Bool
     public var lockScreenLyrics: Bool
 
     public init(values: [String: Any] = [:]) {
@@ -28,14 +27,12 @@ public struct MusicPreferences: Equatable, Sendable {
         idleDuration = idle.isFinite ? min(10, max(0, idle)) : 3
         hideSongTitleExtras = values["hideSongTitleExtras"] as? Bool ?? false
         showLyrics = values["showLyrics"] as? Bool ?? false
-        inlineLyrics = values["inlineLyrics"] as? Bool ?? false
         lockScreenLyrics = values["lockScreenLyrics"] as? Bool ?? false
     }
 
-    /// Single effective lock-card lyric policy. The master switch always wins;
-    /// the lock-specific choice remains stored while the master is off.
+    /// Lock and desktop lyrics are independently selectable.
     public var showsLockScreenLyrics: Bool {
-        showLyrics && lockScreenLyrics
+        lockScreenLyrics
     }
 
     public func hidesActivity(source: String, frontmost: String) -> Bool {
