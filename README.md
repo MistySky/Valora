@@ -9,14 +9,14 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- Download the signed arm64 DMG and its checksums from [Valora 2.0.0](https://github.com/MistySky/Valora/releases/tag/v2.0.0). It uses the `Valora Self-Signed` identity and is distributed without Apple notarization.
+- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.1 release](https://github.com/MistySky/Valora/releases/tag/v2.0.1).
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
 
 ## Scope
 
-### 2.0.0
+### 2.0.1
 
 Under **Notch** in Settings, **Codex Usage** and **Connectivity** each have one switch. On a display without a physical notch, enabled readings appear as soon as the music wings return to their default shape. The readings stay visible as the pointer enters. The physical camera cutout only affects where the expanded content can be drawn.
 
@@ -24,7 +24,9 @@ With Music enabled, expanding the notch opens the player first. Click to expand,
 
 The music switch controls playback monitoring and audio-output polling. Codex and headphone battery readings have their own switches and remain available with music off. Disabling Codex stops its reads and refresh timer. Disabling Connectivity stops Bluetooth device polling and connection listeners.
 
-The headphone row keeps its place above the Codex rows. On a physical notch it sits below the camera. An unavailable or disabled source leaves its space empty. Earbuds with equal levels share one reading, and the case retains its last nonzero charge. The orange and green bars show the percentage **used** in the five-hour and weekly Codex windows. Their reset dates and the earliest upcoming card expiry share the same right edge. The compact notch shows **remaining** quota. The menu-bar panel contains the calendar and system-monitor summary.
+The headphone row keeps its place above the Codex rows. On a physical notch it sits below the camera. An unavailable or disabled source leaves its space empty. Earbuds with equal levels share one reading, and the case retains its last nonzero charge. Each Codex window has its own reset date. The reset-card row shows the count and, when the current reading includes one, the earliest future expiry. All three dates align on the right. The menu-bar panel contains the calendar and system-monitor summary.
+
+The compact notch and expanded monitor both show **remaining** quota. In the five-hour and weekly rows, the green portion is available and the grey portion is used. Missing percentages show `—` with an empty grey track.
 
 The monitor uses the full player height, including space for expanded volume controls and lyrics, and shares the available height between the Codex rows. The title stays near the headphone divider, each progress bar stays with its label, and the reset-card row has room above the curved bottom edge.
 

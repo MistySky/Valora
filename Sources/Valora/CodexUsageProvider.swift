@@ -53,9 +53,11 @@ enum CodexNotchDemand: Equatable {
 @Observable
 final class CodexUsageProvider {
     private(set) var snapshot: CodexUsageSnapshot = .initial
-    private(set) var isRefreshing = false
     #if VALORA_DEVELOPMENT
     var isRunningForTest: Bool { active }
+    var isRefreshing: Bool { inFlight != nil }
+    @ObservationIgnored private(set) var requestCount = 0
+    @ObservationIgnored private(set) var discardedCount = 0
     #endif
 
     @ObservationIgnored private let readLimits: @Sendable () async throws -> CodexRateLimits
@@ -72,10 +74,6 @@ final class CodexUsageProvider {
     @ObservationIgnored private var consecutiveFailures = 0
     @ObservationIgnored private var lastFailureAt: Date?
     @ObservationIgnored private var suspendedSnapshot: CodexUsageSnapshot?
-    @ObservationIgnored private(set) var requestCount = 0
-    @ObservationIgnored private(set) var completionCount = 0
-    @ObservationIgnored private(set) var discardedCount = 0
-    @ObservationIgnored private(set) var coalescedOpenCount = 0
 
     init(readLimits: @escaping @Sendable () async throws -> CodexRateLimits,
          now: @escaping @Sendable () -> Date = Date.init,
@@ -138,7 +136,7 @@ final class CodexUsageProvider {
         generation &+= 1
         scheduledRefresh?.cancel()
         scheduledRefresh = nil
-        // Do NOT clear inFlight/isRefreshing: a non-cooperative provider or
+        // Do NOT clear inFlight: a non-cooperative provider or
         // app-server child may still be alive. The completion path clears the
         // latch after the old work actually ends.
         inFlight?.cancel()
@@ -197,13 +195,14 @@ final class CodexUsageProvider {
 
     private func startRequest() {
         guard active, inFlight == nil else { return }
-        isRefreshing = true
         // A background refresh keeps the last successful snapshot visible.
         // Only the first read, with no successful cache, may show loading.
         if !snapshot.hasSuccessfulData {
             snapshot = .loading()
         }
+        #if VALORA_DEVELOPMENT
         requestCount &+= 1
+        #endif
         generation &+= 1
         let requestGeneration = generation
         let task = Task { @MainActor [weak self] in
@@ -225,8 +224,6 @@ final class CodexUsageProvider {
         // stale or the provider was stopped/restarted. The generation only
         // decides whether it may commit.
         inFlight = nil
-        isRefreshing = false
-        completionCount &+= 1
         if active, requestGeneration == generation {
             switch result {
             case .success(let reading):
@@ -240,16 +237,14 @@ final class CodexUsageProvider {
                 // A transport timeout can retain its known snapshot during
                 // an active session. A rejected or unauthenticated read cannot
                 // establish that it still describes the same account.
-                if snapshot.hasSuccessfulData, failure.status == .timedOut {
-                    var stale = snapshot
-                    stale.refreshErrorMessage = failure.message
-                    snapshot = stale
-                } else {
+                if !snapshot.hasSuccessfulData || failure.status != .timedOut {
                     snapshot = failure
                 }
             }
         } else {
+            #if VALORA_DEVELOPMENT
             discardedCount &+= 1
+            #endif
         }
         guard active else { return }
         if pendingRefresh {
@@ -289,7 +284,8 @@ final class CodexUsageProvider {
         if let error = error as? CodexUsageError {
             switch error {
             case .missingEngine: return .failure(.missingEngine)
-            case .notSignedIn, .processExited: return .failure(.notSignedIn)
+            case .notSignedIn: return .failure(.notSignedIn)
+            case .processExited: return .failure(.unavailable)
             case .timeout: return .failure(.timedOut)
             case .protocolError(let message): return .failure(.protocolError, message: message)
             case .outputLimit: return .failure(.protocolError, message: "Codex 输出超过上限")

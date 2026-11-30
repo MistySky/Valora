@@ -3,6 +3,7 @@ import Foundation
 /// Formats Codex quota values and dates in the expanded notch.
 enum CodexUsageSummaryFormatter {
     static let placeholder = "—"
+    private static let datePattern: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)"
 
     /// `重置卡 2 张` — count only; the app never redeems a credit. The single
     /// space before the unit is deliberate: the user reads `2张` as too tight.
@@ -21,11 +22,7 @@ enum CodexUsageSummaryFormatter {
 
     static func time(_ date: Date?, calendar: Calendar = .current, locale: Locale = .current) -> String {
         guard let date else { return placeholder }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "MM/dd HH:mm"
-        return formatter.string(from: date)
+        return date.formatted(Date.VerbatimFormatStyle(format: datePattern, locale: locale,
+                                                       timeZone: calendar.timeZone, calendar: calendar))
     }
 }

@@ -24,10 +24,13 @@ final class CodexAppServerClient: @unchecked Sendable {
 
     let executable: URL
     let timeout: TimeInterval
+    private let makeProcess: @Sendable () -> Process
 
-    init(executable: URL, timeout: TimeInterval = 8) {
+    init(executable: URL, timeout: TimeInterval = 8,
+         makeProcess: @escaping @Sendable () -> Process = { Process() }) {
         self.executable = executable
         self.timeout = max(0.5, timeout)
+        self.makeProcess = makeProcess
         Self.ignoreBrokenPipeOnce
     }
 
@@ -58,7 +61,7 @@ final class CodexAppServerClient: @unchecked Sendable {
         let run = Run(executable: executable, timeout: timeout)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                run.start(continuation)
+                run.start(continuation, makeProcess: makeProcess)
             }
         } onCancel: {
             run.abort(CancellationError())
@@ -78,15 +81,27 @@ final class CodexAppServerClient: @unchecked Sendable {
         private var stderrHandle: FileHandle?
         private var stdoutBuffer = Data()
         private var deadline: DispatchWorkItem?
-        private var killDeadline: DispatchWorkItem?
 
         init(executable: URL, timeout: TimeInterval) {
             self.executable = executable
             self.timeout = timeout
         }
 
-        func start(_ continuation: CheckedContinuation<CodexRateLimits, Error>) {
-            let process = Process()
+        func start(_ continuation: CheckedContinuation<CodexRateLimits, Error>,
+                   makeProcess: () -> Process) {
+            lock.lock()
+            if finished {
+                // Cancelled before the engine existed: finish without spawning.
+                let error = pendingError ?? CancellationError()
+                lock.unlock()
+                continuation.resume(throwing: error)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+
+            Self.reapPreviousChildren()
+            let process = makeProcess()
             process.executableURL = executable
             process.arguments = ["app-server"]
             let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
@@ -94,25 +109,18 @@ final class CodexAppServerClient: @unchecked Sendable {
             process.standardOutput = stdout
             process.standardError = stderr
 
+            // Cancellation may finish the read while the previous child exits.
+            // Publish the new child, both drains and the deadline together so a
+            // concurrent finish either prevents launch or owns all its cleanup.
             lock.lock()
-            if finished {
-                // Cancelled before the engine existed: finish without spawning.
-                let error = pendingError ?? CancellationError()
-                self.continuation = continuation
-                lock.unlock()
-                continuation.resume(throwing: error)
-                return
-            }
-            self.continuation = continuation
+            guard !finished else { lock.unlock(); return }
             self.process = process
             stdoutHandle = stdout.fileHandleForReading
             stderrHandle = stderr.fileHandleForReading
-            lock.unlock()
-
-            Self.reapPreviousChildren()
             do {
                 try process.run()
             } catch {
+                lock.unlock()
                 finish(.failure(CodexUsageError.missingEngine))
                 return
             }
@@ -127,7 +135,15 @@ final class CodexAppServerClient: @unchecked Sendable {
                 _ = handle.availableData
             }
 
-            // Writes happen off the caller's actor; failures are terminal.
+            let work = DispatchWorkItem { [weak self] in
+                self?.finish(.failure(CodexUsageError.timeout))
+            }
+            deadline = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
+            lock.unlock()
+
+            // A child can close stdin after buffering a final reply. Only
+            // stdout or the absolute deadline decides the result of the read.
             let payload = [
                 #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"valora","version":"0"}}}"#,
                 #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
@@ -136,18 +152,13 @@ final class CodexAppServerClient: @unchecked Sendable {
             DispatchQueue.global(qos: .utility).async { [weak self, weak stdin] in
                 guard let self, let stdin else { return }
                 guard self.isActive else { return }
-                for line in payload {
-                    stdin.fileHandleForWriting.write(Data((line + "\n").utf8))
+                let input = stdin.fileHandleForWriting
+                do {
+                    try input.write(contentsOf: Data((payload.joined(separator: "\n") + "\n").utf8))
+                } catch {
+                    try? input.close()
                 }
             }
-
-            let work = DispatchWorkItem { [weak self] in
-                self?.finish(.failure(CodexUsageError.timeout))
-            }
-            lock.lock()
-            deadline = work
-            lock.unlock()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
         }
 
         private var isActive: Bool {
@@ -156,7 +167,6 @@ final class CodexAppServerClient: @unchecked Sendable {
         }
 
         private func consume(_ data: Data) {
-            guard !data.isEmpty else { return }
             lock.lock()
             guard !finished else { lock.unlock(); return }
             stdoutBuffer.append(data)
@@ -169,6 +179,12 @@ final class CodexAppServerClient: @unchecked Sendable {
             while let newline = stdoutBuffer.firstIndex(of: 0x0A) {
                 complete.append(Data(stdoutBuffer[stdoutBuffer.startIndex..<newline]))
                 stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newline)
+            }
+            if data.isEmpty, !stdoutBuffer.isEmpty {
+                // Accept a complete last JSON object even if the process
+                // exited before writing its final newline.
+                complete.append(stdoutBuffer)
+                stdoutBuffer.removeAll()
             }
             lock.unlock()
 
@@ -190,6 +206,7 @@ final class CodexAppServerClient: @unchecked Sendable {
                 }
                 return
             }
+            if data.isEmpty { finish(.failure(CodexUsageError.processExited)) }
         }
 
         // MARK: - Guaranteed child reaping
@@ -267,13 +284,9 @@ final class CodexAppServerClient: @unchecked Sendable {
                 process.terminate()
                 // Bounded grace, then SIGKILL on a background queue. The caller
                 // is not blocked on the child exiting.
-                let killWork = DispatchWorkItem {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
                     if process.isRunning { kill(process.processIdentifier, SIGKILL) }
                 }
-                let previous = killDeadline
-                killDeadline = killWork
-                previous?.cancel()
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5, execute: killWork)
             }
 
             switch result {

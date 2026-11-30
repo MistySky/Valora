@@ -162,6 +162,7 @@ final class CalmonCalendarModel {
     func showMonth(_ date: Date) {
         visibleMonth = Self.monthStart(for: date, calendar: calendar)
         rebuild()
+        refreshCalendarHolidays()
     }
 
     /// Weekday header labels in display order, following the week-start preference.
@@ -240,7 +241,6 @@ final class CalmonCalendarModel {
         weeks = newWeeks
         detail = makeDetail()
         menuBarText = makeMenuBarText()
-        refreshHolidayRangeIfVisible(display: display)
     }
 
     private func makeCell(date: Date, monthStart: Date, display: Calendar) -> DayCell {
@@ -395,14 +395,6 @@ final class CalmonCalendarModel {
         return DateInterval(start: calendar.startOfDay(for: first.date), end: end)
     }
 
-    private func refreshHolidayRangeIfVisible(display: Calendar? = nil) {
-        guard holidayReadAllowed, panelVisible, calendarModuleVisible,
-              let range = visibleGridRange else { return }
-        provider.ensureEvents(range: range)
-        // The selected day is inside the visible grid when the panel is open;
-        // the provider's range cache covers both grid and detail.
-    }
-
     // MARK: - Lifecycle and authorized system-event reads
 
     var currentTimeZone: TimeZone { calendar.timeZone }
@@ -435,7 +427,6 @@ final class CalmonCalendarModel {
         calendarModuleVisible = calendarModule
         provider.setPanelVisible(panel && calendarModule)
         if panel && calendarModule {
-            refreshHolidayRangeIfVisible()
             refreshCalendarHolidays()
         }
     }
@@ -443,11 +434,12 @@ final class CalmonCalendarModel {
     /// Refresh only the trusted holiday range. Personal calendar events are not
     /// read or displayed in this product slice.
     func refreshCalendarHolidays() {
-        guard started, panelVisible, calendarModuleVisible, readGate() else {
-            if !readGate(), provider.releaseHolidaySource() { rebuild() }
+        guard holidayReadAllowed else {
+            if provider.releaseHolidaySource() { rebuild() }
             return
         }
-        refreshHolidayRangeIfVisible()
+        guard started, panelVisible, calendarModuleVisible, let range = visibleGridRange else { return }
+        provider.ensureEvents(range: range)
     }
 
     // MARK: - System observations

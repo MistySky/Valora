@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import XCTest
 @testable import Valora
 
@@ -91,11 +92,16 @@ final class MenuBarModuleControllerTests: XCTestCase {
     }
 
     func testReenablingCalendarRepairsAnExistingHiddenItem() {
-        let (_, _, controller) = fixture()
+        let (_, model, controller) = fixture()
         controller.start(startSampling: false)
         defer { controller.stop() }
         let calendar = controller.calendarItem
         calendar?.isVisible = false
+        withObservationTracking {
+            _ = model.weeks
+        } onChange: {
+            XCTFail("Repairing the existing status item should keep the current calendar grid")
+        }
         controller.setCalendarVisible(true)
         XCTAssertEqual(controller.calendarItem?.autosaveName, "Valora.Calendar")
         XCTAssertTrue(controller.calendarItem?.isVisible == true)

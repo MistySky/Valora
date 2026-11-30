@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import ReferenceCore
 import SwiftUI
 import XCTest
@@ -44,8 +45,7 @@ final class HoverMonitorLayoutTests: XCTestCase {
         (span.upperBound + span.lowerBound) / 2
     }
 
-    // Probe in the unfilled part of both tracks. Retain only lines spanning
-    // nearly all the content width so text and footer controls never qualify.
+    // Both the fill and the grey track span this scan line together.
     private func trackRows(in image: NSBitmapImageRep) throws -> [Int] {
         var groups: [ClosedRange<Int>] = []
         for y in 0..<image.pixelsHigh {
@@ -63,19 +63,13 @@ final class HoverMonitorLayoutTests: XCTestCase {
         return groups.map(mid)
     }
 
-    private func assertQuotaTracks(in image: NSBitmapImageRep, allowHeadphoneDivider: Bool) throws -> [Int] {
+    private func assertQuotaTracks(in image: NSBitmapImageRep, allowHeadphoneDivider: Bool,
+                                   remaining: [Double] = [0.82, 0.60]) throws -> [Int] {
         let rows = try trackRows(in: image)
-        if !allowHeadphoneDivider {
-            XCTAssertEqual(rows.count, 2, "Only the two quota windows have a progress track")
-        }
-        var fills: [Int] = []
-        var positions: [Int] = []
-        for y in rows {
-            let start = color(in: image, x: 60, y: y)
-            let orange = start.redComponent > start.blueComponent + 0.25
-                && start.redComponent > start.greenComponent + 0.12
-            let green = start.greenComponent > start.redComponent + 0.25
-            guard orange || green else { continue }
+        let trackCount = remaining.count
+        XCTAssertTrue((trackCount...(trackCount + (allowHeadphoneDivider ? 1 : 0))).contains(rows.count))
+        let positions = Array(rows.suffix(trackCount))
+        for (y, fraction) in zip(positions, remaining) {
             let visible = (0..<width).filter { x in
                 let sample = color(in: image, x: x, y: y)
                 return max(sample.redComponent, sample.greenComponent, sample.blueComponent) > 0.12
@@ -84,17 +78,68 @@ final class HoverMonitorLayoutTests: XCTestCase {
             XCTAssertEqual(track.count, 252, accuracy: 2)
             XCTAssertEqual(mid(track), width / 2, accuracy: 1)
 
-            let fill = track.filter { x in
-                let sample = color(in: image, x: x, y: y)
-                return orange ? sample.redComponent > sample.blueComponent + 0.25
-                    : sample.greenComponent > sample.redComponent + 0.25
-            }
-            fills.append(orange ? 18 : 40)
-            positions.append(y)
-            XCTAssertEqual(Double(fill.count) / Double(track.count), orange ? 0.18 : 0.40, accuracy: 0.015)
+            let pixels = track.map { color(in: image, x: $0, y: y) }
+            let fillWidth = Int((Double(track.count) * fraction).rounded())
+            // Skip antialiased pixels at the ends of the capsules.
+            let available = pixels.prefix(max(0, fillWidth - 2)).dropFirst(2)
+            let used = pixels.dropFirst(fillWidth + 2).dropLast(2)
+            XCTAssertTrue(available.allSatisfy {
+                $0.greenComponent > max($0.redComponent, $0.blueComponent) + 0.2
+            }, "The leading \(fraction * 100)% of row \(y) should be green")
+            XCTAssertTrue(used.allSatisfy {
+                let brightest = max($0.redComponent, $0.greenComponent, $0.blueComponent)
+                let darkest = min($0.redComponent, $0.greenComponent, $0.blueComponent)
+                return brightest - darkest < 0.06 && darkest > 0.12
+            }, "The rest of row \(y) should be visibly grey")
         }
-        XCTAssertEqual(fills, [18, 40], "Five-hour orange used quota comes above weekly green used quota")
         return positions
+    }
+
+    private func assertQuotaLabels(_ snapshot: CodexUsageSnapshot, fiveHour: String, week: String) throws {
+        let view = IdleNotchMonitorView(quota: snapshot, device: nil)
+            .frame(width: CGFloat(width), height: 175)
+        let data = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data))
+        let pdf = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: nil, nil))
+        ImageRenderer(content: view).render { size, draw in
+            var page = CGRect(origin: .zero, size: size)
+            pdf.beginPage(mediaBox: &page)
+            draw(pdf)
+            pdf.endPage()
+        }
+        pdf.closePDF()
+        let document = try XCTUnwrap(PDFDocument(data: data as Data))
+        let page = try XCTUnwrap(document.page(at: 0))
+        // PDF text extraction may use compatibility ideographs and insert spaces between glyphs.
+        let text = try XCTUnwrap(page.string).precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
+        for (label, percent, window) in [("5小时", fiveHour, snapshot.fiveHour), ("每周", week, snapshot.week)] {
+            let reset = CodexUsageSummaryFormatter.time(window?.resetsAt)
+            let row = label + "剩余" + percent + reset.filter { !$0.isWhitespace }
+            XCTAssertTrue(text.contains(row), "Expected \(row) in \(text)")
+            if window?.resetsAt != nil {
+                let date = try XCTUnwrap(document.findString(reset, withOptions: []).first)
+                XCTAssertEqual(date.bounds(for: page).maxX, CGFloat(width + 252) / 2, accuracy: 2)
+            }
+        }
+    }
+
+    func testRemainingQuotaTextMatchesEachWindowAndKeepsItsResetDate() throws {
+        try assertQuotaLabels(quota, fiveHour: "82%", week: "60%")
+    }
+
+    func testFullExhaustedAndMissingQuotaRenderTheCorrespondingValuesAndTracks() throws {
+        var snapshot = quota
+        snapshot.fiveHour = .init(usedPercent: 0, resetsAt: quota.fiveHour?.resetsAt)
+        snapshot.week = .init(usedPercent: 100, resetsAt: quota.week?.resetsAt)
+        let limits = try bitmap(quota: snapshot, device: nil, height: 175)
+        _ = try assertQuotaTracks(in: limits, allowHeadphoneDivider: false, remaining: [1, 0])
+        try assertQuotaLabels(snapshot, fiveHour: "100%", week: "0%")
+
+        snapshot.fiveHour = nil
+        snapshot.week = .init(usedPercent: nil, resetsAt: quota.week?.resetsAt)
+        let missing = try bitmap(quota: snapshot, device: nil, height: 175)
+        _ = try assertQuotaTracks(in: missing, allowHeadphoneDivider: false, remaining: [0, 0])
+        try assertQuotaLabels(snapshot, fiveHour: "—", week: "—")
     }
 
     func testQuotaStaysInItsOwnSlotAtBothPlayerHeightsOnBothDisplayTypes() throws {

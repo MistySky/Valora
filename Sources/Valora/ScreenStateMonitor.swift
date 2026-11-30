@@ -19,7 +19,7 @@ import ReferenceCore
 final class ScreenStateMonitor {
     private let screens: () -> [NSScreen]
     private var timer: Timer?
-    private var observers: [NSObjectProtocol] = []
+    private var cancelNotifications: (() -> Void)?
     private var suppressUntil = Date()
     private(set) var isFullscreen = false
     private(set) var isMissionControl = false
@@ -52,21 +52,15 @@ final class ScreenStateMonitor {
 
     func start() {
         stop()
-        for name in [NSWorkspace.didActivateApplicationNotification,
-                     NSWorkspace.activeSpaceDidChangeNotification,
-                     NSApplication.didChangeScreenParametersNotification] {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
-            })
-        }
-        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
+        cancelNotifications = Self.observeNotifications { [weak self] name in
+            guard let self else { return }
+            if name == NSWorkspace.didWakeNotification {
                 // ScreenManager.hasRecentlySleptOrWoke: suppress false positives
                 // while the desktop/space state settles after wake.
-                self?.suppressUntil = Date().addingTimeInterval(2)
-                self?.refresh()
+                suppressUntil = Date().addingTimeInterval(2)
             }
-        })
+            refresh()
+        }
         let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -78,11 +72,30 @@ final class ScreenStateMonitor {
 
     func stop() {
         timer?.invalidate(); timer = nil
-        observers.forEach(NotificationCenter.default.removeObserver)
-        observers.removeAll()
+        cancelNotifications?()
+        cancelNotifications = nil
     }
 
     isolated deinit { stop() }
+
+    static func observeNotifications(application: NotificationCenter = .default,
+                                     workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+                                     onEvent: @escaping @MainActor @Sendable (Notification.Name) -> Void) -> () -> Void {
+        let notifications: [(NotificationCenter, Notification.Name)] = [
+            (workspace, NSWorkspace.didActivateApplicationNotification),
+            (workspace, NSWorkspace.activeSpaceDidChangeNotification),
+            (workspace, NSWorkspace.didWakeNotification),
+            (application, NSApplication.didChangeScreenParametersNotification)
+        ]
+        let observers = notifications.map { center, name in
+            (center, center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { onEvent(name) }
+            })
+        }
+        return {
+            for (center, observer) in observers { center.removeObserver(observer) }
+        }
+    }
 
     func refresh() {
         guard Date() >= suppressUntil else { return }

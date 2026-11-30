@@ -4,6 +4,26 @@ import XCTest
 
 @MainActor
 final class IndependentHolidayDispatchTests: XCTestCase {
+    func testOpeningCalendarRequestsTheHolidayRangeOnce() async {
+        var gateChecks = 0
+        let transport = FixtureHolidayTransport(calendars: [
+            HolidayCalendarDescriptor(id: "test", title: "中国节假日",
+                                      sourceTitle: "Fixture", isReadOnly: true)
+        ], records: [])
+        let provider = HolidayProvider(authorizationCheck: { true }, transportFactory: { transport })
+        let model = CalmonCalendarModel(provider: provider, readGate: {
+            gateChecks += 1
+            return true
+        })
+        model.start()
+        defer { model.stop() }
+        gateChecks = 0
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        XCTAssertEqual(gateChecks, 1)
+        for _ in 0..<30 where transport.eventReadCount == 0 { await Task.yield() }
+        XCTAssertEqual(transport.eventReadCount, 1)
+    }
+
     func testDisablingHolidayReadsReleasesTheStoreWhileBaseCalendarRemainsOpen() async {
         var enabled = true
         var creations = 0

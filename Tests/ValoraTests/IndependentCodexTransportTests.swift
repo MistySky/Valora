@@ -110,14 +110,39 @@ final class IndependentCodexTransportTests: XCTestCase {
         XCTAssertTrue(completed, "cancellation before start stranded its continuation")
     }
 
+    func testCancellationDuringLaunchPreparationLeavesProcessUnlaunched() async throws {
+        let process = Process()
+        let initialPID = process.processIdentifier
+        let engine = try silentEngine(seconds: 1)
+        let client = CodexAppServerClient(executable: engine, makeProcess: {
+            // The continuation is registered, and the new child is still local.
+            withUnsafeCurrentTask { $0?.cancel() }
+            return process
+        })
+        let read = Task { try await client.readRateLimits() }
+        do {
+            _ = try await read.value
+            XCTFail("read succeeded after cancellation during process preparation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(process.executableURL, engine)
+        XCTAssertEqual(process.processIdentifier, initialPID)
+        XCTAssertNil((process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler)
+        XCTAssertNil((process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler)
+    }
+
     private func silentEngine(seconds: Double) throws -> URL {
+        try fakeEngine(script: "IFS= read -r a\nIFS= read -r b\nIFS= read -r c\nexec /bin/sleep \(seconds)")
+    }
+
+    private func fakeEngine(script: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("valora-codex-transport-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("engine")
-        try "#!/bin/sh\nIFS= read -r a\nIFS= read -r b\nIFS= read -r c\nexec /bin/sleep \(seconds)\n"
-            .write(to: file, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n\(script)\n".write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         return file
     }
@@ -149,6 +174,35 @@ final class IndependentCodexTransportTests: XCTestCase {
         }
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.7,
                           "blocking availableData must not prevent the deadline from firing")
+    }
+
+    func testExitWithoutACompleteReplyFailsBeforeTheReadDeadline() async throws {
+        for script in ["exit 1", "printf '%s' '{\"id\":2,'"] {
+            let engine = try fakeEngine(script: script)
+            let client = CodexAppServerClient(executable: engine, timeout: 6)
+            let start = ContinuousClock.now
+            do {
+                _ = try await client.readRateLimits()
+                XCTFail("engine exited without a complete quota reply")
+            } catch {
+                XCTAssertEqual(error as? CodexUsageError, .processExited)
+            }
+            XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+        }
+    }
+
+    func testBufferedReplyWinsOnExitWithOrWithoutAFinalNewline() async throws {
+        for format in ["%s\\n", "%s"] {
+            let reply = #"{"id":2,"result":{"rateLimitResetCredits":{"availableCount":3}}}"#
+            let engine = try fakeEngine(script: """
+                exec 0<&-
+                printf '%s\\n' '{"id":1,"result":{}}'
+                printf '\(format)' '\(reply)'
+                """)
+            let client = CodexAppServerClient(executable: engine)
+            let reading = try await client.readRateLimits()
+            XCTAssertEqual(reading.resetAvailableCount, 3)
+        }
     }
 
     /// The engine ignores SIGTERM on purpose. A cancelled read must not leave a

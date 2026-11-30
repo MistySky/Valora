@@ -17,8 +17,6 @@ struct CodexQuotaWindow: Equatable, Sendable {
 struct CodexResetCredit: Identifiable, Equatable, Sendable {
     let id: String
     let expiresAt: Date?
-
-    var expirationDate: Date? { expiresAt }
 }
 
 /// Minimal parsed result of Codex app-server `account/rateLimits/read`.
@@ -64,9 +62,6 @@ struct CodexUsageSnapshot: Equatable, Sendable {
     var resetCredits: [CodexResetCredit]
     var observedAt: Date?
     var message: String?
-    /// Set when a later background read failed but an earlier successful
-    /// snapshot is still displayed.
-    var refreshErrorMessage: String? = nil
 
     var planType: String? = nil
 
@@ -94,18 +89,15 @@ struct CodexUsageSnapshot: Equatable, Sendable {
               message: message ?? status.displayMessage)
     }
 
-    /// Kept as the raw used-percent projection for internal compatibility.
-    var fiveHourPercentText: String { Self.percentText(fiveHour?.usedPercent) }
-    var weekPercentText: String { Self.percentText(week?.usedPercent) }
+    var hasMonitorDetail: Bool {
+        fiveHour?.remainingPercent != nil || fiveHour?.resetsAt != nil
+            || week?.remainingPercent != nil || week?.resetsAt != nil
+            || resetAvailableCount != nil || resetCredits.contains { $0.expiresAt != nil }
+    }
 
-    /// Display values: official remaining quota, never a fabricated 100% when
-    /// the service did not provide a percentage.
-    var fiveHourRemainingPercentText: String { Self.percentText(fiveHour?.remainingPercent) }
-    var weekRemainingPercentText: String { Self.percentText(week?.remainingPercent) }
-
-    private static func percentText(_ value: Double?) -> String {
-        guard let value, value.isFinite else { return "--%" }
-        return "\(Int(value.rounded()))%"
+    func nextCreditExpiration(after now: Date) -> Date? {
+        guard resetAvailableCount != 0 else { return nil }
+        return resetCredits.lazy.compactMap(\.expiresAt).filter { $0 > now }.min()
     }
 }
 

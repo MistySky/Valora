@@ -76,13 +76,14 @@ final class CodexUsageSummaryTests: XCTestCase {
 
     func testNotchResetTimeIncludesDateAndTime() {
         let reset = calendar.date(byAdding: .day, value: 3, to: now)!
-        let text = CodexUsageSummaryFormatter.time(reset,
-                                                   calendar: calendar, locale: locale)
-        XCTAssertTrue(text.contains("/"), "week reset must not be a bare clock time: \(text)")
-        XCTAssertTrue(text.contains(":"))
+        XCTAssertEqual(CodexUsageSummaryFormatter.time(reset, calendar: calendar, locale: locale), "11/18 06:13")
+        let midnight = calendar.startOfDay(for: reset)
+        XCTAssertEqual(CodexUsageSummaryFormatter.time(midnight, calendar: calendar, locale: locale), "11/18 00:00")
+        var utc = calendar
+        utc.timeZone = .gmt
+        XCTAssertEqual(CodexUsageSummaryFormatter.time(midnight, calendar: utc, locale: locale), "11/17 16:00")
+        XCTAssertEqual(CodexUsageSummaryFormatter.time(nil, calendar: calendar, locale: locale), "—")
     }
-
-    // MARK: - Line width with the real font
 
     // MARK: - Memory formats
 

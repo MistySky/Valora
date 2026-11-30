@@ -157,11 +157,11 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         visibility.calendarVisible = visible
         guard started else { return }
         if visible {
-            if calendarItem == nil {
-                calendarItem = makeStatusItem(autosaveName: "Valora.Calendar")
-            } else {
+            if let calendarItem {
                 Self.ensureStatusItemVisible(calendarItem, autosaveName: "Valora.Calendar")
+                return
             }
+            calendarItem = makeStatusItem(autosaveName: "Valora.Calendar")
             calendar.start()
             calendar.handleWake()
             updateCalendarImage()
@@ -235,9 +235,7 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
 
     private func handleWake() {
         guard started else { return }
-        if calendarVisible { calendar.handleWake() }
         if systemMonitorVisible, samplingEnabled { monitor.start() }
-        updateCalendarImage()
         updateMonitorImage()
     }
 

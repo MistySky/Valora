@@ -8,6 +8,33 @@ final class ScreenStateMonitorTests: XCTestCase {
     private let dock = "com.apple.dock"
     private let windowManager = "com.apple.WindowManager"
 
+    func testWorkspaceAndApplicationNotificationsUseTheirOwnCentersThroughCancellation() {
+        let application = NotificationCenter()
+        let workspace = NotificationCenter()
+        let workspaceEvents = [NSWorkspace.didActivateApplicationNotification,
+                               NSWorkspace.activeSpaceDidChangeNotification,
+                               NSWorkspace.didWakeNotification]
+        let screenChange = NSApplication.didChangeScreenParametersNotification
+        var received: [Notification.Name] = []
+        let cancel = ScreenStateMonitor.observeNotifications(application: application, workspace: workspace) {
+            received.append($0)
+        }
+
+        for name in workspaceEvents { application.post(name: name, object: nil) }
+        workspace.post(name: screenChange, object: nil)
+        XCTAssertTrue(received.isEmpty)
+
+        for name in workspaceEvents { workspace.post(name: name, object: nil) }
+        application.post(name: screenChange, object: nil)
+        XCTAssertEqual(received, workspaceEvents + [screenChange])
+
+        cancel()
+        received.removeAll()
+        for name in workspaceEvents { workspace.post(name: name, object: nil) }
+        application.post(name: screenChange, object: nil)
+        XCTAssertTrue(received.isEmpty)
+    }
+
     private func window(_ id: Int, pid: Int = 40, layer: Int = 0, owner: String = "App",
                         rect: CGRect? = nil) -> [String: Any] {
         let frame = rect ?? display
