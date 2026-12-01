@@ -10,6 +10,8 @@ struct SettingsView: View {
     @ObservedObject var navigation: SettingsNavigation
     @ObservedObject var draft: SettingsDraft
     @ObservedObject var permissions: AppPermissions
+    @ObservedObject private var launcherHotKey: LauncherHotKeyController
+    private let launcherCatalog: LauncherCatalog
     @Environment(\.controlActiveState) private var active
     @Environment(\.colorScheme) private var colorScheme
     @State private var notice: String? = nil
@@ -17,12 +19,16 @@ struct SettingsView: View {
     private var page: SettingsPage { navigation.page }
 
     init(model: AppModel, settings: RevivalSettings, navigation: SettingsNavigation,
-         draft: SettingsDraft, permissions: AppPermissions = AppPermissions()) {
+         draft: SettingsDraft, permissions: AppPermissions = AppPermissions(),
+         launcherHotKey: LauncherHotKeyController? = nil, launcherCatalog: LauncherCatalog? = nil) {
         self.model = model
         self.settings = settings
         self.navigation = navigation
         self.draft = draft
         self.permissions = permissions
+        self.launcherHotKey = launcherHotKey ?? LauncherHotKeyController(defaults: draft.defaults) {}
+        self.launcherCatalog = launcherCatalog ?? LauncherCatalog(defaults: draft.defaults,
+                                                                  roots: [])
     }
 
     var body: some View {
@@ -215,6 +221,7 @@ struct SettingsView: View {
     @ViewBuilder private var pageContent: some View {
         switch page {
         case .general: general
+        case .launcher: launcherPage
         case .nowPlaying: music
         case .calendar: calendar
         case .lockScreen: lockScreen
@@ -260,6 +267,29 @@ struct SettingsView: View {
                 slider("Hover delay", "hoverDelay", 0, 0...1, unit: "s", decimals: 2, step: 0.05, ticks: 5)
             }
         }
+    }
+
+    @ViewBuilder private var launcherPage: some View {
+        SettingsCard {
+            SettingsToggleRow(title: "启用启动台",
+                              value: Binding(get: { launcherHotKey.isEnabled }, set: launcherHotKey.setEnabled))
+            SettingsRule()
+            LauncherShortcutSetting(controller: launcherHotKey)
+                .disabled(!launcherHotKey.isEnabled)
+            if launcherHotKey.needsInputMonitoring {
+                Button("打开输入监控设置…") {
+                    _ = CGRequestListenEventAccess()
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.link)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 9)
+            }
+        }
+        LauncherAliasSettings(catalog: launcherCatalog, enabled: launcherHotKey.isEnabled)
     }
 
     @ViewBuilder private var lockScreen: some View {

@@ -5,7 +5,7 @@ import Foundation
 enum SettingsText {
     static func localized(_ value: String) -> String { chinese[value] ?? value }
     static let chinese: [String: String] = [
-        "General": "通用", "Notifications": "通知", "Live Activities": "实时活动",
+        "General": "通用", "Launcher": "启动台", "Notifications": "通知", "Live Activities": "实时活动",
         "Battery": "电池", "Connectivity": "设备连接", "Focus": "专注模式",
         "Display": "显示", "Sound": "声音", "Now Playing": "音乐",
         "Calendar": "日历", "Lock Screen": "锁定屏幕", "Codex Usage": "Codex 用量", "Show menu bar icon": "显示菜单栏图标",

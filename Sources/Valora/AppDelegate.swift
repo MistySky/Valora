@@ -50,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lockCardPreview: LockCardPreviewController?
     #endif
     private var settingsWindow: NSWindow?
+    private var launcher: ApplicationLauncherController?
+    private var launcherHotKey: LauncherHotKeyController?
+    private lazy var launcherCatalog = LauncherCatalog(defaults: runtimeDefaults)
     private let settingsNavigation = SettingsNavigation()
     lazy var settingsDraft = SettingsDraft(defaults: runtimeDefaults)
     private var subscriptions = Set<AnyCancellable>()
@@ -95,7 +98,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         #endif
         settings.$hideFromScreenCapture.removeDuplicates().sink { [weak self] hidden in
-            MainActor.assumeIsolated { self?.settingsWindow?.sharingType = hidden ? .none : .readOnly }
+            MainActor.assumeIsolated {
+                self?.settingsWindow?.sharingType = hidden ? .none : .readOnly
+                self?.launcher?.hideFromScreenCapture = hidden
+            }
         }.store(in: &subscriptions)
         NSApp.setActivationPolicy(.accessory)
         model.showSettingsAction = { [weak self] in self?.showSettings() }
@@ -487,9 +493,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         #endif
 
+        let shortcut = LauncherHotKeyController(defaults: runtimeDefaults) { [weak self] in
+            self?.toggleApplicationLauncher()
+        }
+        launcherHotKey = shortcut
         let actualLogin = LoginItem.isEnabled
         settingsDraft.binding("launchAtLogin", actualLogin).wrappedValue = actualLogin
         setupMenu()
+        shortcut.start()
+        shortcut.$isEnabled.dropFirst().sink { [weak self] enabled in
+            guard !enabled, let self else { return }
+            self.launcher?.dismiss()
+            self.launcher = nil
+            self.launcherCatalog.discardIndex()
+        }.store(in: &subscriptions)
         lockMusic = LockMusicCoordinator(
             model,
             notchWindowProvider: { [weak coordinator] in coordinator?.lockFallbackPanel },
@@ -774,6 +791,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         menu.autoenablesItems = false
+        if launcherHotKey?.isEnabled == true {
+            let launcherItem = NSMenuItem(title: "打开启动台", action: #selector(toggleApplicationLauncher), keyEquivalent: "")
+            launcherItem.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+            menu.addItem(launcherItem)
+        }
         let displayItem = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu()
         let selected = settingsDraft.value("showOnDisplay", "Main display")
@@ -828,10 +850,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func toggleApplicationLauncher() {
+        guard startupMode == .production, launcherHotKey?.isEnabled == true, !model.isSessionLocked,
+              Self.canPresentLauncher(in: CGSessionCopyCurrentDictionary() as? [String: Any]) else { return }
+        if launcher == nil {
+            launcher = ApplicationLauncherController(catalog: launcherCatalog)
+            launcher?.hideFromScreenCapture = settings.hideFromScreenCapture
+        }
+        launcher?.toggle()
+    }
+
+    static func canPresentLauncher(in session: [String: Any]?) -> Bool {
+        // An unlocked desktop may omit the screen-lock flag entirely.
+        session?[kCGSessionOnConsoleKey as String] as? Bool == true
+            && LockActivationRegistry.lockState(from: session) != true
+    }
+
     @objc func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(model:model,settings:settings,navigation:settingsNavigation,
-                                    draft:settingsDraft,permissions:appPermissions)
+                                    draft:settingsDraft,permissions:appPermissions,
+                                    launcherHotKey: launcherHotKey,
+                                    launcherCatalog: startupMode == .production ? launcherCatalog : nil)
             let (window, _) = SettingsWindowFactory.make(rootView: view)
             window.center()
             settingsWindow = window
@@ -862,6 +902,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     #endif
 
     func applicationWillTerminate(_ notification: Notification) {
+        launcherHotKey?.stop()
+        launcherHotKey = nil
+        launcher?.dismiss()
+        launcher = nil
         // Do not touch the lazy model here when no controller was constructed;
         // termination must not create an AppModel/ConnectivityController and
         // accidentally start its lifecycle.

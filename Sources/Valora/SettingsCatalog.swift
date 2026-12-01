@@ -8,6 +8,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     // Stored identity/raw values stay stable; the sidebar groups are the
     // single source of presentation order.
     case general = "General"
+    case launcher = "Launcher"
     case nowPlaying = "Now Playing"
     case lockScreen = "Lock Screen"
     case connectivity = "Connectivity"
@@ -20,6 +21,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: return "gearshape.fill"
+        case .launcher: return "square.grid.2x2.fill"
         case .nowPlaying: return "play.fill"
         case .lockScreen: return "lock.fill"
         case .connectivity: return "headphones"
@@ -32,6 +34,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     var color: Color {
         switch self {
         case .general: return .gray
+        case .launcher: return .indigo
         case .nowPlaying, .calendar: return Color(red: 0.98, green: 0.22, blue: 0.40)
         case .lockScreen: return Color(white: 0.16)
         case .connectivity: return Color(red: 0, green: 0.75, blue: 0.54)
@@ -56,7 +59,7 @@ struct SettingsSidebarGroup: Identifiable {
 
 enum SettingsSidebar {
     static let groups: [SettingsSidebarGroup] = [
-        SettingsSidebarGroup(title: nil, pages: [.general]),
+        SettingsSidebarGroup(title: nil, pages: [.general, .launcher]),
         SettingsSidebarGroup(title: "刘海屏", pages: [.nowPlaying, .lockScreen, .connectivity, .codexUsage]),
         SettingsSidebarGroup(title: "菜单栏", pages: [.calendar, .systemMonitor]),
         SettingsSidebarGroup(title: "Valora", pages: [.about])
