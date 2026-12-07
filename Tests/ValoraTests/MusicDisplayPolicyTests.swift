@@ -47,24 +47,91 @@ final class MusicDisplayPolicyTests: XCTestCase {
         XCTAssertEqual(LockDisplayPolicy.select(from: [left, main], preference: LockDisplayPolicy.selectionKey(for: right))?.id, main.id)
     }
 
-    func testDisconnectSavesBuiltInAndReconnectKeepsItSelected() {
+    private func withDisplayPreferences(_ values: [String: String] = [:], _ body: (UserDefaults) -> Void) {
         let suite = "valora.display-selection.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(values, forKey: "referenceSettingsUI")
+        body(defaults)
+    }
+
+    func testDisconnectFallsBackAndReconnectRestoresPreferredExternalAfterOfflineRelaunch() {
         let builtIn = display("internal", builtIn: true)
-        let external = display("external")
-        // Simulate an older version that persisted a display name.
-        defaults.set(["showOnDisplay": external.name], forKey: "referenceSettingsUI")
-        let draft = SettingsDraft(defaults: defaults)
-        draft.reconcileDisplaySelection(in: [external, builtIn])
-        XCTAssertEqual(draft.value("showOnDisplay", ""), "display:external")
-        draft.reconcileDisplaySelection(in: [])
-        XCTAssertEqual(draft.value("showOnDisplay", ""), "display:external")
-        draft.reconcileDisplaySelection(in: [builtIn])
-        draft.reconcileDisplaySelection(in: [external, builtIn])
-        let reopened = RevivalSettings(defaults: defaults)
-        XCTAssertEqual(reopened.selectedDisplay, "Built-in display")
-        XCTAssertEqual(reopened.lockPreferences.display, reopened.selectedDisplay)
+        let preferred = display("U2701B")
+        let other = display("other")
+        let preference = SettingsDisplayCatalog.key(for: preferred)
+        withDisplayPreferences(["showOnDisplay": preference]) { defaults in
+            @MainActor
+            func check(_ draft: SettingsDraft, screens: [DisplayDescriptor], target: DisplayDescriptor?,
+                       line: UInt = #line) {
+                draft.reconcileDisplaySelection(in: screens)
+                let stored = RevivalSettings(defaults: defaults)
+                XCTAssertEqual(stored.selectedDisplay, preference, line: line)
+                XCTAssertEqual(SettingsDisplayCatalog.target(stored.selectedDisplay, in: screens), target, line: line)
+                XCTAssertEqual(LockDisplayPolicy.targets(from: screens, preference: stored.lockPreferences.display),
+                               target.map { [$0] } ?? [], line: line)
+            }
+
+            let draft = SettingsDraft(defaults: defaults)
+            check(draft, screens: [builtIn, preferred], target: preferred)
+            check(draft, screens: [], target: nil)
+            check(draft, screens: [other, builtIn], target: builtIn)
+            let relaunched = SettingsDraft(defaults: defaults)
+            check(relaunched, screens: [other, builtIn], target: builtIn)
+            check(relaunched, screens: [other], target: other)
+            check(relaunched, screens: [other, builtIn, preferred], target: preferred)
+        }
+    }
+
+    func testExplicitSelectionDuringFallbackWinsWhenOriginalScreenReturns() {
+        let builtIn = display("internal", builtIn: true)
+        let original = display("U2701B")
+        let other = display("other")
+        for choice in [builtIn, other] {
+            withDisplayPreferences(["showOnDisplay": SettingsDisplayCatalog.key(for: original)]) { defaults in
+                let draft = SettingsDraft(defaults: defaults)
+                draft.reconcileDisplaySelection(in: [other, builtIn])
+                let key = SettingsDisplayCatalog.key(for: choice)
+                draft.binding("showOnDisplay", "").wrappedValue = key
+                let screens = [original, other, builtIn]
+                draft.reconcileDisplaySelection(in: screens)
+                let reopened = RevivalSettings(defaults: defaults)
+                XCTAssertEqual(reopened.selectedDisplay, key)
+                XCTAssertEqual(SettingsDisplayCatalog.target(reopened.selectedDisplay, in: screens), choice)
+                XCTAssertEqual(LockDisplayPolicy.targets(from: screens, preference: reopened.lockPreferences.display), [choice])
+            }
+        }
+    }
+
+    func testOfflineLegacyDisplayNameMigratesWhenThatDisplayReturns() {
+        let builtIn = display("internal", builtIn: true)
+        let external = display("U2701B")
+        for oldKey in ["showOnDisplay", "lockScreenDisplay"] {
+            withDisplayPreferences([oldKey: external.name]) { defaults in
+                SettingsDraft(defaults: defaults).reconcileDisplaySelection(in: [builtIn])
+                let relaunched = SettingsDraft(defaults: defaults)
+                relaunched.reconcileDisplaySelection(in: [builtIn, external])
+                let expected = SettingsDisplayCatalog.key(for: external)
+                let settings = RevivalSettings(defaults: defaults)
+                XCTAssertEqual(settings.selectedDisplay, expected)
+                XCTAssertEqual(settings.lockPreferences.display, expected)
+            }
+        }
+    }
+
+    func testInitialAndLegacyAutomaticDisplayChoicesStillResolveToOneScreen() {
+        let builtIn = display("internal", builtIn: true)
+        let external = display("U2701B")
+        let choices: [String?] = [nil, "Automatic", "All displays", "Main display"]
+        for choice in choices {
+            let values = choice.map { ["showOnDisplay": $0] } ?? [:]
+            withDisplayPreferences(values) { defaults in
+                let draft = SettingsDraft(defaults: defaults)
+                draft.reconcileDisplaySelection(in: [external, builtIn])
+                let expected = SettingsDisplayCatalog.key(for: choice == "Main display" ? external : builtIn)
+                XCTAssertEqual(RevivalSettings(defaults: defaults).selectedDisplay, expected)
+            }
+        }
     }
 
     func testLockPrefersOnlineBuiltInEvenWhenExternalIsMain() {

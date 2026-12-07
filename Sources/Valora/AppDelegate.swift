@@ -776,8 +776,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         let displayItem = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu()
-        let selected = settingsDraft.value("showOnDisplay", "Main display")
-        let options = SettingsDisplayCatalog.menuChoices(for: LockDisplayPolicy.availableDisplays())
+        let displays = LockDisplayPolicy.availableDisplays()
+        let preferred = settingsDraft.value("showOnDisplay", "Main display")
+        let selected = SettingsDisplayCatalog.target(preferred, in: displays).map(SettingsDisplayCatalog.key(for:))
+        let options = SettingsDisplayCatalog.menuChoices(for: displays)
         for entry in options {
             let option = entry.key
             let item = NSMenuItem(title: entry.title, action: #selector(selectDisplay(_:)), keyEquivalent: "")

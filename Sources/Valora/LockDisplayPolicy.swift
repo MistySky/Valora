@@ -2,9 +2,7 @@ import AppKit
 import ColorSync
 import ReferenceCore
 
-/// Lock surfaces follow available hardware, independently of music targets.
-/// NSScreen order supplies the main-display fallback; inactive/offline built-in
-/// displays (including clamshell mode) are not eligible.
+/// The desktop notch and lock surfaces share the same active display targets.
 enum LockDisplayPolicy {
     static let mainDisplay = "Main display"
 
@@ -19,13 +17,8 @@ enum LockDisplayPolicy {
 
     static func select(from displays: [DisplayDescriptor],
                        preference: String = LockMusicPreferences.automaticDisplay) -> DisplayDescriptor? {
-        let available = displays.filter(\.isActive)
-        if preference == mainDisplay || preference == "All displays" { return available.first }
-        if preference.hasPrefix("display:"),
-           let chosen = available.first(where: { selectionKey(for: $0) == preference }) {
-            return chosen
-        }
-        return available.first(where: \.isBuiltIn) ?? available.first
+        if preference == "All displays" { return displays.first(where: \.isActive) }
+        return SettingsDisplayCatalog.target(preference, in: displays)
     }
 
     static func targets(from displays: [DisplayDescriptor], preference: String) -> [DisplayDescriptor] {

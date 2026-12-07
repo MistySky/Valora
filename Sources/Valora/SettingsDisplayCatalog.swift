@@ -8,14 +8,30 @@ enum SettingsDisplayCatalog {
         display.isBuiltIn ? builtIn : LockDisplayPolicy.selectionKey(for: display)
     }
 
-    /// Resolve old main/all/name preferences and disconnected hardware to one active screen.
+    /// Migrate legacy settings without saving a temporary fallback as the user's choice.
+    static func preferredKey(_ selection: String?, in displays: [DisplayDescriptor]) -> String? {
+        switch selection {
+        case nil, "", "Main display", "All displays", LockMusicPreferences.automaticDisplay:
+            return target(selection, in: displays).map(key(for:))
+        case let selection?:
+            return match(selection, in: displays.filter(\.isActive)).map(key(for:)) ?? selection
+        }
+    }
+
+    /// Resolve the saved preference against the currently active screens.
     static func target(_ selection: String?, in displays: [DisplayDescriptor]) -> DisplayDescriptor? {
         let active = displays.filter(\.isActive)
         if selection == "Main display" { return active.first }
-        if let selection, let match = active.first(where: {
-            key(for: $0) == selection || $0.name == selection || LockDisplayPolicy.selectionKey(for: $0) == selection
-        }) { return match }
+        if let selection, let chosen = match(selection, in: active) { return chosen }
         return active.first(where: \.isBuiltIn) ?? active.first
+    }
+
+    private static func match(_ selection: String, in active: [DisplayDescriptor]) -> DisplayDescriptor? {
+        if selection == builtIn { return active.first(where: \.isBuiltIn) }
+        if selection.hasPrefix("display:") {
+            return active.first { LockDisplayPolicy.selectionKey(for: $0) == selection }
+        }
+        return active.first { $0.name == selection }
     }
 
     static func menuChoices(for displays: [DisplayDescriptor]) -> [(key: String, title: String)] {

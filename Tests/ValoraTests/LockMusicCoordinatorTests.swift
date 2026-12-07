@@ -301,10 +301,10 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let external = DisplayDescriptor(id: "external", name: "External",
             frame: CGRect(x: -1920, y: 300, width: 1920, height: 1080), safeAreaTop: 0,
             auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 25)
-        var screens = [external, builtIn] // External is main, music is external.
+        var screens = [external, builtIn] // External is main, built-in is preferred.
         settings.forceSimulatedNotch = true
         var preferences = defaults.dictionary(forKey: "referenceSettingsUI") ?? [:]
-        preferences["showOnDisplay"] = "External"
+        preferences["showOnDisplay"] = SettingsDisplayCatalog.key(for: builtIn)
         defaults.set(preferences, forKey: "referenceSettingsUI")
         settings.reloadPreferences()
         let coordinator = makeCoordinator(displays: { screens })
@@ -331,9 +331,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
                        "production placement must pass external policy: minY300 + height1080 * 0.30")
         XCTAssertEqual(coordinator.informationPanel.frame.midX, external.frame.midX)
         XCTAssertFalse(model.lockNotchGeometry?.hasPhysicalNotch == true)
-        // User decision 2026-11-05: lock display selection stays independent of
-        // the music target, but on a screen without a physical notch the lock
-        // shape follows the existing "force simulated notch" switch.
+        // On a screen without a physical notch the lock shape follows the
+        // existing "force simulated notch" switch.
         XCTAssertEqual(settings.forceSimulatedNotch, true)
         XCTAssertEqual(model.lockNotchGeometry?.compact.height, 24,
                        "simulated lock geometry must use the simulated shape, not the capsule")
@@ -344,7 +343,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
-    func testSharedDisplayMovesOverlayAndCardsAndPersistsFallback() async throws {
+    func testSharedDisplayMovesOverlayAndCardsBackToReconnectedPreferredDisplay() async throws {
         let internalScreen = DisplayDescriptor(id: "internal", name: "Internal", frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
             safeAreaTop: 32, auxiliaryLeftWidth: 771, auxiliaryRightWidth: 771, menuBarHeight: 32, isBuiltIn: true)
         let external = DisplayDescriptor(id: "external", name: "External", frame: CGRect(x: -1920, y: 300, width: 1920, height: 1080),
@@ -375,11 +374,11 @@ final class LockMusicCoordinatorTests: XCTestCase {
         draft.reconcileDisplaySelection(in: screens)
         events.onScreensChanged?()
         assertTarget(internalScreen)
-        XCTAssertEqual(RevivalSettings(defaults: defaults).lockPreferences.display, "Built-in display")
+        XCTAssertEqual(RevivalSettings(defaults: defaults).lockPreferences.display, chosen)
         screens = [external, internalScreen]
         draft.reconcileDisplaySelection(in: screens)
         events.onScreensChanged?()
-        assertTarget(internalScreen)
+        assertTarget(external)
     }
 
     func testAllDisplaysSharesPlaybackSessionAndCleansUpEveryWindow() throws {

@@ -9,12 +9,16 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.1 release](https://github.com/MistySky/Valora/releases/tag/v2.0.1).
+- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.2 release](https://github.com/MistySky/Valora/releases/tag/v2.0.2).
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
 
 ## Scope
+
+### 2.0.2
+
+Valora remembers the display you select in **General → Display on**. When you unplug it, the notch moves to the built-in display, or to the first active display if the lid is closed. Reconnecting the preferred display moves the notch back, even if you restarted Valora while it was disconnected. Selecting another display sets a new preference.
 
 ### 2.0.1
 

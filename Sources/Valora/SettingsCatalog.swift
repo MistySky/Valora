@@ -97,11 +97,8 @@ final class SettingsDraft: ObservableObject {
     func reconcileDisplaySelection(in displays: [DisplayDescriptor]) {
         let saved = snapshot["showOnDisplay"] as? String
         let previous = saved ?? snapshot["lockScreenDisplay"] as? String
-        guard let display = SettingsDisplayCatalog.target(previous, in: displays) else { return }
-        let key = SettingsDisplayCatalog.key(for: display)
-        if key != saved {
-            binding("showOnDisplay", key).wrappedValue = key
-        }
+        guard let key = SettingsDisplayCatalog.preferredKey(previous, in: displays), key != saved else { return }
+        binding("showOnDisplay", key).wrappedValue = key
     }
 
     var lockGlassIntensity: Binding<Double> {

@@ -566,25 +566,8 @@ final class WindowCoordinator {
             windowNumber: record.panel.windowNumber)
     }
 
-    private func selectedDisplays() -> [DisplayDescriptor] {
-        let all = displayProvider().filter(\.isActive)
-        guard !all.isEmpty else { return [] }
-        switch model.settings.selectedDisplay {
-        case "All displays": return all
-        case "Built-in display": return all.filter(\.isBuiltIn)
-        case "Main display": return Array(all.prefix(1))
-        default:
-            let selection = model.settings.selectedDisplay
-            let named = selection.hasPrefix("display:")
-                ? all.filter { LockDisplayPolicy.selectionKey(for: $0) == selection }
-                : all.filter { $0.name == selection }
-            return named.isEmpty ? Array(all.prefix(1)) : named
-        }
-    }
-
     private func place() {
-        let selectedRaw = selectedDisplays()
-        let selected = selectedRaw.isEmpty ? Array(displayProvider().filter(\.isActive).prefix(1)) : selectedRaw
+        let selected = LockDisplayPolicy.targets(from: displayProvider(), preference: model.settings.selectedDisplay)
         let wanted = Set(selected.map(\.id))
         var kept: [ScreenPanel] = []
         for record in panels {
