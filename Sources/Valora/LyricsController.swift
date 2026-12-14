@@ -69,7 +69,9 @@ final class LyricsController {
     /// Called synchronously after the media controller has written a complete
     /// metadata snapshot, so old lyrics do not survive a track change frame.
     func mediaMetadataChanged() {
-        guard metadataSubscription != nil else { return }
+        // A hidden surface unsubscribes, but a complete media snapshot can
+        // still invalidate a retained timeline before the card reappears.
+        guard started, metadataSubscription != nil || currentIdentity != nil else { return }
         update()
     }
 
@@ -117,11 +119,15 @@ final class LyricsController {
             clearLyrics()
             return
         }
+        let identity = LyricsTrackIdentity(title: model.title, artist: model.artist,
+                                           album: model.album, duration: model.duration)
         // No surface showing lyrics: never start a request, and cancel any
         // in-flight one. A loaded timeline is retained (the surface may come
         // back with the same track).
         guard surfaceNeedsLyrics else {
-            if task != nil {
+            if let currentIdentity, currentIdentity != identity {
+                clearLyrics()
+            } else if task != nil {
                 cancelCurrentTask()
                 generation &+= 1
                 if model.lyrics.status == .loading {
@@ -131,19 +137,11 @@ final class LyricsController {
             }
             return
         }
-        let identity: LyricsTrackIdentity? =
-            LyricsTrackIdentity(title: model.title, artist: model.artist,
-                                album: model.album, duration: model.duration)
-
         if identity == currentIdentity, interruptedIdentity != identity { return }
         cancelCurrentTask()
         interruptedIdentity = nil
         generation &+= 1
         currentIdentity = identity
-        guard let identity else {
-            model.lyrics = LyricsDisplayState()
-            return
-        }
 
         let request = LyricsRequest(identity: identity, title: model.title,
                                     artist: model.artist, album: model.album,
@@ -151,29 +149,20 @@ final class LyricsController {
         let token = generation
         model.lyrics = LyricsDisplayState(status: .loading, identity: identity)
         taskRunning = true
-        task = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled else { return }
+        task = Task { @MainActor [weak self, provider, budget] in
+            guard self != nil, !Task.isCancelled else { return }
             defer {
-                if self.generation == token { self.taskRunning = false }
+                if let self, self.generation == token { self.taskRunning = false }
             }
             do {
+                // A provider may outlive the deadline or ignore cancellation.
+                // Its task needs only the request and the provider.
                 let providerTask = Task {
                     try Task.checkCancellation()
-                    return try await self.provider.lyrics(for: request)
+                    return try await provider.lyrics(for: request)
                 }
-                let timeoutTask = Task { () throws -> LyricsFetchResult in
-                    try await Task.sleep(nanoseconds: UInt64(max(0, self.budget) * 1_000_000_000))
-                    throw LyricsFetchError.timedOut
-                }
-                let race = LyricsDeadlineRace(provider: providerTask, timeout: timeoutTask)
-                let result = try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { continuation in
-                        race.attach(continuation)
-                    }
-                } onCancel: {
-                    race.cancel()
-                }
-                guard !Task.isCancelled, self.generation == token,
+                let result = try await LyricsDeadlineRace.resolve(providerTask, within: budget)
+                guard let self, !Task.isCancelled, self.generation == token,
                       self.currentIdentity == identity,
                       self.surfaceNeedsLyrics else { return }
                 switch result {
@@ -190,7 +179,7 @@ final class LyricsController {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, self.generation == token,
+                guard let self, !Task.isCancelled, self.generation == token,
                       self.currentIdentity == identity,
                       self.surfaceNeedsLyrics else { return }
                 self.model.lyrics = LyricsDisplayState(status: .unavailable, identity: identity)
@@ -216,23 +205,33 @@ final class LyricsController {
 /// underlying tasks, and ignores late provider completion.
 // @unchecked Sendable: every mutable field below is guarded by `lock`; this
 // gate owns no UI/model state and never resumes its continuation twice.
-private final class LyricsDeadlineRace: @unchecked Sendable {
+final class LyricsDeadlineRace<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
-    private var pendingResult: Result<LyricsFetchResult, Error>?
-    private var continuation: CheckedContinuation<LyricsFetchResult, Error>?
-    private let provider: Task<LyricsFetchResult, Error>
-    private let timeout: Task<LyricsFetchResult, Error>
-    private var providerWaiter: Task<Void, Never>?
-    private var timeoutWaiter: Task<Void, Never>?
-    private var started = false
+    private var pendingResult: Result<Value, Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
+    private let provider: Task<Value, Error>
+    private let timeout: Task<Value, Error>
 
-    init(provider: Task<LyricsFetchResult, Error>, timeout: Task<LyricsFetchResult, Error>) {
+    static func resolve(_ provider: Task<Value, Error>, within budget: TimeInterval) async throws -> Value {
+        let timeout = Task<Value, Error> {
+            try await Task.sleep(for: .seconds(budget))
+            throw LyricsFetchError.timedOut
+        }
+        let race = LyricsDeadlineRace(provider: provider, timeout: timeout)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { race.attach($0) }
+        } onCancel: {
+            race.cancel()
+        }
+    }
+
+    private init(provider: Task<Value, Error>, timeout: Task<Value, Error>) {
         self.provider = provider
         self.timeout = timeout
     }
 
-    func attach(_ continuation: CheckedContinuation<LyricsFetchResult, Error>) {
+    private func attach(_ continuation: CheckedContinuation<Value, Error>) {
         lock.lock()
         if finished {
             let result = pendingResult
@@ -244,31 +243,29 @@ private final class LyricsDeadlineRace: @unchecked Sendable {
             return
         }
         self.continuation = continuation
-        let shouldStart = !started
-        started = true
         lock.unlock()
-        if shouldStart { startWaiters() }
+        startWaiters()
     }
 
-    func cancel() {
+    private func cancel() {
         finish(.failure(CancellationError()))
     }
 
     private func startWaiters() {
-        providerWaiter = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             do { self.finish(.success(try await self.provider.value)) }
             catch { self.finish(.failure(error)) }
         }
-        timeoutWaiter = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             do { self.finish(.success(try await self.timeout.value)) }
             catch { self.finish(.failure(error)) }
         }
     }
 
-    private func finish(_ result: Result<LyricsFetchResult, Error>) {
-        let completion: CheckedContinuation<LyricsFetchResult, Error>?
+    private func finish(_ result: Result<Value, Error>) {
+        let completion: CheckedContinuation<Value, Error>?
         lock.lock()
         if finished {
             lock.unlock()

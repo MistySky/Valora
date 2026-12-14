@@ -11,8 +11,8 @@ final class MediaControllerRecoveryTests: XCTestCase {
     private var fake: FakeSystemMediaSource!
     private var controller: MediaController!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.media-recovery.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -21,10 +21,10 @@ final class MediaControllerRecoveryTests: XCTestCase {
         fake = FakeSystemMediaSource()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         controller?.stop()
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func makeController(retryInterval: TimeInterval = 0) {

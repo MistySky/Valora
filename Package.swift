@@ -2,11 +2,8 @@
 import Foundation
 import PackageDescription
 
-// The experimental desktop lyric renderer is only compiled into an explicit
-// experiment build:
-//   VALORA_LYRICS_EXPERIMENT=1 swift build -c release
-// Normal debug/release builds never define it, so the production SwiftUI row
-// stays the only implementation in shipped binaries.
+// scripts/build.sh selects the shipped native renderer. Plain SwiftPM builds
+// can still omit the flag to compare the original SwiftUI row.
 let lyricsExperiment = ProcessInfo.processInfo.environment["VALORA_LYRICS_EXPERIMENT"] == "1"
 
 // Valora: Swift 6 language mode migration of the Alcove music revival sources.
@@ -37,6 +34,9 @@ let package = Package(
             dependencies: [
                 "NativeBridge", "ReferenceCore"
             ],
+            // package.py copies these directly into Contents/Resources.
+            // Debug tests read the same JSON files relative to #filePath.
+            exclude: ["Resources/SolarTerms"],
             resources: [.copy("Resources/Notch/ChatGPTMark.png")],
             // Development-only verification suites, audits and preview surfaces
             // are compiled out of release builds. The users' release app must
@@ -54,8 +54,10 @@ let package = Package(
                 .linkedFramework("AVKit")
             ]
         ),
-        .testTarget(name: "ReferenceCoreTests", dependencies: ["ReferenceCore"]),
+        .testTarget(name: "ReferenceCoreTests", dependencies: ["ReferenceCore"],
+                    exclude: ["Fixtures/qq-qrc-studio.hex"]),
         .testTarget(name: "ValoraTests", dependencies: ["Valora", "ReferenceCore"],
+                    exclude: ["Fixtures/range_http_server.py"],
                     swiftSettings: lyricsExperiment ? [.define("VALORA_LYRICS_EXPERIMENT")] : [])
     ],
     swiftLanguageModes: [.v6]

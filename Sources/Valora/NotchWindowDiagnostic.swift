@@ -134,7 +134,7 @@ final class NotchWindowDiagnostic {
                 sessionLocked: Bool,
                 notchMounted: Bool,
                 windowNumber: Int) {
-        guard let path else { return }
+        guard isEnabled else { return }
         var key = reason + "|" + phase + "|" + displayID
         key += "|" + String(describing: screenFrame)
         key += "|" + String(Double(safeAreaTop)) + "|" + String(Double(menuBarHeight))
@@ -186,7 +186,7 @@ final class NotchWindowDiagnostic {
     /// coordinates, not yet WindowServer pixels; named separately from host and
     /// screen coordinates so it cannot be mistaken for a rendered frame.
     func recordSwiftUILayout(phase: String, globalRect: CGRect) {
-        guard let path else { return }
+        guard isEnabled else { return }
         var key = "swiftui-layout|" + phase
         key += "|" + String(describing: globalRect)
         guard policy.shouldRecord(kind: "swiftui-layout", phase: capturePhase(phase), key: key,
@@ -201,8 +201,7 @@ final class NotchWindowDiagnostic {
     func recordOverlay(reason: String, phase: String, frame: CGRect,
                        hostFrame: CGRect, visible: Bool, sessionLocked: Bool,
                        windowNumber: Int, space: [String: Any]) {
-        guard let path else { return }
-        let locked = sessionLocked || phase != "hidden"
+        guard isEnabled else { return }
         var key = "overlay|" + reason + "|" + phase + "|" + String(describing: frame)
         key += "|" + String(describing: hostFrame) + "|" + String(visible)
         key += "|" + String(windowNumber) + "|" + String(describing: space)
@@ -240,7 +239,7 @@ final class NotchWindowDiagnostic {
     /// presentation Space; these are scalar snapshots only, never other apps.
     func recordSpace(reason: String, phase: String, sessionLocked: Bool,
                      windowNumber: Int, before: [String: Any], after: [String: Any]) {
-        guard let path else { return }
+        guard isEnabled else { return }
         let key = ["space", reason, phase, String(windowNumber),
                    String(describing: before), String(describing: after)].joined(separator: "|")
         guard policy.shouldRecord(kind: "space", phase: capturePhase(phase), key: key,
@@ -282,7 +281,7 @@ final class NotchWindowDiagnostic {
                                                  withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: path) {
             if let handle = try? FileHandle(forWritingTo: url) {
-                try? handle.seekToEnd()
+                _ = try? handle.seekToEnd()
                 try? handle.write(contentsOf: data + Data([0x0A]))
                 try? handle.close()
             }

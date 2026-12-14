@@ -146,6 +146,8 @@ final class SystemMonitor {
         reader?.purge()
     }
 
+    isolated deinit { stop() }
+
     /// Called by the menu bar controller when the monitoring popover opens/closes.
     func setPanelVisible(_ visible: Bool) {
         guard panelVisible != visible else { return }

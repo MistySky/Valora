@@ -53,14 +53,15 @@ enum LaunchPolicy {
         #endif
     }
 
-    /// The first development-only flag in `arguments` when this is not a
-    /// development build; `nil` means launch may continue normally.
-    ///
-    /// A development build accepts every flag, because the implementations those
-    /// flags reach are part of that build.
+    /// Only exact, registered options can enter QA. Misspelled options in the
+    /// reserved families must never fall through to a live launch in either build.
     static func rejection(arguments: [String], developmentBuild: Bool) -> String? {
-        guard !developmentBuild else { return nil }
-        return arguments.first { developmentFlags.contains($0) }
+        arguments.first { argument in
+            if developmentFlags.contains(argument) { return !developmentBuild }
+            return argument.hasPrefix("--verify") || argument.hasPrefix("--audit")
+                || argument.hasPrefix("--preview") || argument.hasPrefix("--expand-media=")
+                || argument.hasPrefix("--lock-card-preview=")
+        }
     }
 
     /// Development modes that cannot run standalone. They are only modifiers of

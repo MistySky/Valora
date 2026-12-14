@@ -141,9 +141,9 @@ final class HolidayProvider {
     private var arrangementsByKey: [String: [Festival]] = [:]
     private var markersByKey: [String: Marker] = [:]
     private var loadedRange: DateInterval?
-    private var generation: UInt64 = 0
     private var fetchTask: Task<Void, Never>?
-    private var pendingRange: DateInterval?
+    /// The latest grid that still needs data, including a read already in flight.
+    private var requestedRange: DateInterval?
     private var discoveryAttempted = false
     private var observer: NSObjectProtocol?
     private let calendar: Calendar
@@ -264,77 +264,41 @@ final class HolidayProvider {
         if selectedCalendarID == nil { refreshSource() }
         guard let calendarID = selectedCalendarID else { return }
         if let loadedRange, loadedRange.start <= range.start, loadedRange.end >= range.end {
+            // Returning to a cached month supersedes both a late read and any
+            // month queued behind it. Keep the visible month's markers intact.
+            requestedRange = nil
             return
         }
-        loadEvents(range: range, calendarID: calendarID)
-    }
-
-    private func loadEvents(range: DateInterval, calendarID: String) {
-        guard started, panelVisible, authorizationCheck(), !fixtureActive else { return }
-        guard let transport = ensureTransport() else { return }
-        generation &+= 1
-        let requestedGeneration = generation
-        if fetchTask != nil {
-            pendingRange = range
-            return
-        }
+        requestedRange = range
+        guard fetchTask == nil, let transport = ensureTransport() else { return }
         fetchTask = Task { @MainActor [weak self, transport] in
-            guard let self else { return }
-            // Re-check at the actual transport execution boundary, not only in
-            // the caller that queued the Task. A hide/stop/revoke between these
-            // two points must perform zero transport reads.
-            guard self.started, self.panelVisible, self.authorizationCheck(),
-                  !self.fixtureActive, requestedGeneration == self.generation,
-                  self.selectedCalendarID == calendarID else {
-                self.rejectBeforeTransport(generation: requestedGeneration,
-                                           calendarID: calendarID)
-                return
+            // Even a cancelled system call owns this slot until it returns.
+            // Keep the transport alive across that call, without pinning the provider.
+            defer {
+                if let self {
+                    self.fetchTask = nil
+                    if let next = self.requestedRange { self.ensureEvents(range: next) }
+                }
             }
+            guard self?.needsEvents(range: range, calendarID: calendarID) == true else { return }
             let records = await transport.events(calendarID: calendarID, range: range)
-            let mapped = Task.isCancelled ? nil : records.map { Self.map(records: $0, range: range, calendar: self.calendar) }
-            self.finishFetch(generation: requestedGeneration, range: range,
-                             calendarID: calendarID, title: self.selectedCalendarTitle ?? "",
-                             records: mapped)
+            guard let self, self.needsEvents(range: range, calendarID: calendarID) else { return }
+            self.requestedRange = nil
+            guard let records else { return }
+            let mapped = Self.map(records: records, range: range, calendar: self.calendar)
+            self.eventsByKey = mapped.festivals
+            self.arrangementsByKey = mapped.arrangements
+            self.markersByKey = mapped.markers
+            self.loadedRange = range
+            self.sourceStatus = .active(self.selectedCalendarTitle ?? "")
+            self.revision += 1
+            self.onHolidayDataChanged?()
         }
     }
 
-    /// Release the in-flight latch when a queued Task is rejected before it
-    /// touches transport. If the panel is still active and a newer range was
-    /// queued, start exactly that latest range; otherwise leave for a later open.
-    private func rejectBeforeTransport(generation requestedGeneration: UInt64, calendarID: String) {
-        fetchTask = nil
-        guard started, panelVisible, authorizationCheck(), !fixtureActive,
-              let pending = pendingRange, let selected = selectedCalendarID else { return }
-        pendingRange = nil
-        loadEvents(range: pending, calendarID: selected)
-    }
-
-    private func finishFetch(generation requestedGeneration: UInt64, range: DateInterval, calendarID: String,
-                             title: String,
-                             records: (festivals: [String: [Festival]], arrangements: [String: [Festival]], markers: [String: Marker])?) {
-        fetchTask = nil
-        guard started, panelVisible, authorizationCheck() else {
-            invalidateEvents()
-            return
-        }
-        if requestedGeneration == generation, selectedCalendarID == calendarID, let records {
-            eventsByKey = records.festivals
-            arrangementsByKey = records.arrangements
-            markersByKey = records.markers
-            loadedRange = range
-            sourceStatus = .active(title)
-            revision += 1
-            onHolidayDataChanged?()
-        }
-        if let pending = pendingRange, let selected = selectedCalendarID {
-            pendingRange = nil
-            // A rebuild triggered by this publication can queue the same range;
-            // it is already covered by the result that just landed.
-            if let covered = loadedRange, covered.start <= pending.start, covered.end >= pending.end {
-                return
-            }
-            loadEvents(range: pending, calendarID: selected)
-        }
+    private func needsEvents(range: DateInterval, calendarID: String) -> Bool {
+        !Task.isCancelled && started && panelVisible && !fixtureActive
+            && requestedRange == range && selectedCalendarID == calendarID && authorizationCheck()
     }
 
     /// Pure injected-fixture path for QA. It uses no EventKit store.
@@ -365,8 +329,7 @@ final class HolidayProvider {
 
     func invalidateEvents() {
         fetchTask?.cancel()
-        generation &+= 1
-        pendingRange = nil
+        requestedRange = nil
         eventsByKey = [:]
         arrangementsByKey = [:]
         markersByKey = [:]
@@ -378,8 +341,7 @@ final class HolidayProvider {
         panelVisible = visible
         if !visible {
             fetchTask?.cancel()
-            generation &+= 1
-            pendingRange = nil
+            requestedRange = nil
             removeObserver()
             return
         }
@@ -393,6 +355,11 @@ final class HolidayProvider {
         started = false
         panelVisible = false
         releaseHolidaySource()
+    }
+
+    isolated deinit {
+        fetchTask?.cancel()
+        removeObserver()
     }
 
     @discardableResult

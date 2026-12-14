@@ -11,8 +11,8 @@ final class MultiDisplayCoordinatorTests: XCTestCase {
     private var model: AppModel!
     private var coordinator: WindowCoordinator!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.multidisplay.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -34,11 +34,11 @@ final class MultiDisplayCoordinatorTests: XCTestCase {
         coordinator.start(trackPointer: false)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         coordinator?.cancelPendingHover()
         coordinator?.collapse()
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     func testAllDisplaysCreatesOneInteractivePanelPerScreen() throws {

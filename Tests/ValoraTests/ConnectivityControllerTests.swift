@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Valora
 @testable import ReferenceCore
@@ -8,6 +9,42 @@ private final class TestSound: LowBatterySoundPlaying {
     var stops = 0
     func playLowBattery() { plays += 1 }
     func stopLowBattery() { stops += 1 }
+}
+
+private actor EventCountingSource: ConnectedAudioSource {
+    private(set) var calls = 0
+    private let duringFirstRead: @MainActor @Sendable () -> Void
+
+    init(duringFirstRead: @escaping @MainActor @Sendable () -> Void) {
+        self.duringFirstRead = duringFirstRead
+    }
+
+    func snapshot() async -> ConnectedAudioSnapshot {
+        calls += 1
+        let number = calls
+        if number == 1 { await duringFirstRead() }
+        return ConnectedAudioSnapshot(devices: [], output: "Output \(number)")
+    }
+}
+
+@MainActor
+private final class SuspendedDeviceSource: ConnectedAudioSource {
+    let started = XCTestExpectation(description: "Device read entered")
+    let returned = XCTestExpectation(description: "Device read returned")
+    private var reply: CheckedContinuation<ConnectedAudioSnapshot, Never>?
+
+    func snapshot() async -> ConnectedAudioSnapshot {
+        defer { returned.fulfill() }
+        return await withCheckedContinuation { continuation in
+            reply = continuation
+            started.fulfill()
+        }
+    }
+
+    func finish(with snapshot: ConnectedAudioSnapshot) {
+        reply?.resume(returning: snapshot)
+        reply = nil
+    }
 }
 
 private actor DelayedSource: ConnectedAudioSource {
@@ -45,6 +82,75 @@ final class ConnectivityControllerTests: XCTestCase {
                         modelUID: String = "2014 4c") -> AudioDevice {
         AudioDevice(id: id, name: "AirPods \(id)", left: battery, right: battery,
                     single: nil, active: true, isAirPods: true, modelUID: modelUID)
+    }
+
+    private func checkEventReads(duringRead: Bool, expectedReads: Int) async {
+        let model = model()
+        let events = ConnectivitySystemEvents(registerConnection: { _, _ in nil },
+                                              observeAudio: { _, _ in nil })
+        let source = EventCountingSource {
+            if duringRead {
+                events.onChange?()
+                events.onChange?()
+            }
+        }
+        let controller = ConnectivityController(model, source: source, sound: TestSound(), systemEvents: events)
+        controller.start(polling: false)
+        defer { controller.stop() }
+        let delivered = XCTestExpectation(description: "Only current device data is published")
+        var outputs: [String] = []
+        let token = model.$audioOutput.dropFirst().sink { output in
+            outputs.append(output)
+            delivered.fulfill()
+        }
+        defer { token.cancel() }
+        events.onConnect?("fixture")
+        if !duringRead { events.onChange?() }
+        let result = await XCTWaiter.fulfillment(of: [delivered], timeout: 2)
+        XCTAssertEqual(result, .completed)
+        let reads = await source.calls
+        XCTAssertEqual(reads, expectedReads)
+        XCTAssertEqual(outputs, ["Output \(expectedReads)"])
+    }
+
+    func testEventsBeforeDeviceReadShareOneSnapshot() async {
+        await checkEventReads(duringRead: false, expectedReads: 1)
+    }
+
+    func testEventsDuringDeviceReadDiscardStaleSnapshotAndRefreshOnce() async {
+        await checkEventReads(duringRead: true, expectedReads: 2)
+    }
+
+    func testCoalescedEventCannotUseARevokedGrantOrBlockLaterReads() async {
+        let model = model()
+        let events = ConnectivitySystemEvents(registerConnection: { _, _ in nil },
+                                              observeAudio: { _, _ in nil })
+        let source = EventCountingSource {}
+        var allowed = true
+        let denied = XCTestExpectation(description: "Queued events check the current grant")
+        let controller = ConnectivityController(model, source: source, sound: TestSound(),
+            systemEvents: events, authorizationGate: {
+                if !allowed { denied.fulfill() }
+                return allowed
+            })
+        controller.start(polling: false)
+        defer { controller.stop() }
+        events.onConnect?("fixture")
+        events.onChange?()
+        allowed = false
+        let checked = await XCTWaiter.fulfillment(of: [denied], timeout: 2)
+        XCTAssertEqual(checked, .completed)
+        let reads = await source.calls
+        XCTAssertEqual(reads, 0)
+
+        let delivered = XCTestExpectation(description: "Future reads are still possible")
+        let token = model.$audioOutput.dropFirst().sink { _ in delivered.fulfill() }
+        defer { token.cancel() }
+        allowed = true
+        controller.refresh()
+        let result = await XCTWaiter.fulfillment(of: [delivered], timeout: 2)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(model.audioOutput, "Output 1")
     }
 
     func testFirstSnapshotIsBaselineAndNewConnectionArrivesOnce() {
@@ -190,6 +296,28 @@ final class ConnectivityControllerTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 200_000_000)
         let calls = await source.callCount()
         XCTAssertEqual(calls, 0, "a stopped controller must not restart from queued setting events")
+    }
+
+    func testStoppedControllerReleasesBeforeDeviceReadReturns() async {
+        let model = model()
+        let source = SuspendedDeviceSource()
+        var controller: ConnectivityController? = ConnectivityController(model, source: source, sound: TestSound())
+        weak let owner = controller
+        controller?.start(polling: false)
+        controller?.refresh()
+        let started = await XCTWaiter.fulfillment(of: [source.started], timeout: 2)
+        XCTAssertEqual(started, .completed)
+        controller?.stop()
+        controller = nil
+        XCTAssertNil(owner, "a blocked device read must not keep the controller alive")
+
+        let output = model.audioOutput
+        source.finish(with: ConnectedAudioSnapshot(devices: [device("late")], output: "Late output"))
+        let returned = await XCTWaiter.fulfillment(of: [source.returned], timeout: 2)
+        XCTAssertEqual(returned, .completed)
+        XCTAssertEqual(model.audioOutput, output)
+        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertNil(model.connectionToast)
     }
 
     func testLateSourceAcrossStopStartCannotReopenOldToast() async {

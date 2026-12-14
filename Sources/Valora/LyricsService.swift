@@ -37,41 +37,56 @@ protocol LyricsProviding: Sendable {
 /// account, cookie or script subprocess is used. QRC decoding is the MIT-
 /// licensed QQMusicDecoder Swift adaptation in `QQMusicQRC`.
 actor QQMusicLyricsService: LyricsProviding {
+    private typealias Fetch = (result: LyricsFetchResult, retryWordTiming: Bool)
     private struct InFlight {
         let id: UInt64
-        let task: Task<LyricsFetchResult, Error>
+        let task: Task<Fetch, Error>
     }
 
     private let client: any LyricsHTTPClient
     private let cache: LyricsCache
+    private let now: @Sendable () -> Date
+    static let wordTimingCooldown: TimeInterval = 300
     private var inFlight: [LyricsRequest: InFlight] = [:]
     private var nextID: UInt64 = 0
 
     init(client: any LyricsHTTPClient = URLSessionLyricsHTTPClient(),
-         cache: LyricsCache = LyricsCache()) {
+         cache: LyricsCache = LyricsCache(),
+         now: @escaping @Sendable () -> Date = Date.init) {
         self.client = client
         self.cache = cache
+        self.now = now
     }
 
     func lyrics(for request: LyricsRequest) async throws -> LyricsFetchResult {
         try Task.checkCancellation()
         let key = Self.cacheKey(request)
-        if let cached = await cache.get(key) { return cached }
+        let cached = await cache.get(key)
         try Task.checkCancellation()
+        if let cached, (cached.retryWordTimingAfter ?? .distantFuture) > now() {
+            return cached.result
+        }
 
         // A canceled old A must not be joined by a fresh A. The ID check below
         // also prevents an old completion from deleting the replacement entry.
         if let existing = inFlight[request], !existing.task.isCancelled {
-            return try await existing.task.value
+            let shared = try await existing.task.value
+            try Task.checkCancellation()
+            return shared.result
         }
         if inFlight[request]?.task.isCancelled == true { inFlight[request] = nil }
 
         nextID &+= 1
         let id = nextID
-        let task = Task { try await Self.fetch(request, client: client) }
+        let task = Task { [client] in
+            if let cached {
+                return try await Self.recheck(request, fallback: cached.result, client: client)
+            }
+            return try await Self.fetch(request, client: client)
+        }
         inFlight[request] = InFlight(id: id, task: task)
         do {
-            let result = try await withTaskCancellationHandler {
+            let fetched = try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: {
                 task.cancel()
@@ -82,8 +97,9 @@ actor QQMusicLyricsService: LyricsProviding {
                 throw CancellationError()
             }
             inFlight[request] = nil
-            await cache.put(key, result: result)
-            return result
+            let retry = fetched.retryWordTiming ? now().addingTimeInterval(Self.wordTimingCooldown) : nil
+            await cache.put(key, result: fetched.result, retryWordTimingAfter: retry)
+            return fetched.result
         } catch {
             if inFlight[request]?.id == id { inFlight[request] = nil }
             throw error
@@ -96,8 +112,22 @@ actor QQMusicLyricsService: LyricsProviding {
                 String(identity.durationSeconds)].joined(separator: "\u{0}")
     }
 
-    private static func fetch(_ request: LyricsRequest,
-                              client: any LyricsHTTPClient) async throws -> LyricsFetchResult {
+    // A later request can upgrade provisional lines, without polling during a
+    // song or discarding usable lyrics if the service is still unavailable.
+    private static func recheck(_ request: LyricsRequest, fallback: LyricsFetchResult,
+                                client: any LyricsHTTPClient) async throws -> Fetch {
+        try Task.checkCancellation()
+        let attempt = Task { try await fetch(request, client: client, fallback: fallback) }
+        do {
+            return try await LyricsDeadlineRace.resolve(attempt, within: 1)
+        } catch {
+            try Task.checkCancellation()
+            return (fallback, true)
+        }
+    }
+
+    private static func fetch(_ request: LyricsRequest, client: any LyricsHTTPClient,
+                              fallback: LyricsFetchResult? = nil) async throws -> Fetch {
         try Task.checkCancellation()
         let searchURL = try makeSearchURL(request)
         let (searchData, searchStatus) = try await client.data(for: URLRequest(url: searchURL))
@@ -113,11 +143,22 @@ actor QQMusicLyricsService: LyricsProviding {
                 throw LyricsFetchError.noMatch
             case .matched(let candidate):
                 guard !Task.isCancelled else { throw CancellationError() }
-                if let songID = candidate.songID,
-                   let wordTimed = try await fetchQRC(songID: songID, client: client) {
-                    return wordTimed
+                // A match without a numeric ID can still serve LRC via songmid,
+                // but tells us nothing about the presence of word timings.
+                var retryWordTiming = candidate.songID == nil
+                if let songID = candidate.songID {
+                    do {
+                        if let words = try await fetchQRC(songID: songID, client: client) {
+                            return (words, false)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        retryWordTiming = true
+                    }
                 }
-                guard !Task.isCancelled else { throw CancellationError() }
+                try Task.checkCancellation()
+                if let fallback { return (fallback, retryWordTiming) }
                 let lyricURL = try makeLyricURL(songmid: candidate.songmid)
                 var lyricRequest = URLRequest(url: lyricURL)
                 lyricRequest.setValue("https://y.qq.com/portal/player.html", forHTTPHeaderField: "Referer")
@@ -126,13 +167,13 @@ actor QQMusicLyricsService: LyricsProviding {
                 case .failure:
                     throw LyricsFetchError.requestFailed
                 case .noLyrics:
-                    return .noLyrics
+                    return (.noLyrics, false)
                 case .instrumental:
-                    return .instrumental
+                    return (.instrumental, false)
                 case .plainText:
-                    return .unsynchronized
+                    return (.unsynchronized, false)
                 case .timedLRC(let lines, _):
-                    return .timed(LyricTimeline(lines: lines))
+                    return (.timed(LyricTimeline(lines: lines)), retryWordTiming)
                 }
             }
         }
@@ -146,33 +187,14 @@ actor QQMusicLyricsService: LyricsProviding {
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue("Valora/0.1", forHTTPHeaderField: "User-Agent")
         request.httpBody = Data("version=15&miniversion=82&lrctype=4&musicid=\(songID)".utf8)
-        let fetched: (Data, Int)
-        do {
-            fetched = try await client.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
-        guard !Task.isCancelled else { throw CancellationError() }
-        let (data, status) = fetched
-        guard (200..<300).contains(status),
-              let body = String(data: data, encoding: .utf8),
-              let result = tagValue("result", in: body), result == "0",
-              let hex = QQMusicQRC.contentHex(from: body),
-              let decrypted = QQMusicQRC.decrypt(hex: hex),
+        let (data, status) = try await client.data(for: request)
+        try Task.checkCancellation()
+        guard let hex = try QQMusicQRCEvaluator.contentHex(status: status, data: data) else { return nil }
+        guard let decrypted = QQMusicQRC.decrypt(hex: hex),
               let lines = QQMusicQRC.parseLyrics(decrypted: decrypted), !lines.isEmpty else {
-            return nil
+            throw LyricsFetchError.invalidResponse
         }
         return .wordTimed(LyricTimeline(lines: lines))
-    }
-
-    private static func tagValue(_ tag: String, in body: String) -> String? {
-        guard let start = body.range(of: "<\(tag)>"),
-              let end = body.range(of: "</\(tag)>", range: start.upperBound..<body.endIndex) else {
-            return nil
-        }
-        return String(body[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func makeSearchURL(_ request: LyricsRequest) throws -> URL {

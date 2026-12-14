@@ -256,11 +256,11 @@ final class IndependentCodexTransportTests: XCTestCase {
                     + "taskFinished=\(outcome.finished), "
                     + "taskError=\(String(describing: outcome.error))")
             task.cancel()
-            _ = try? await task.value
+            await task.value
             return
         }
         task.cancel()
-        _ = try? await task.value
+        await task.value
 
         // A second read must reap the TERM-ignoring child before it starts.
         let second = Task { try? await CodexAppServerClient(executable: engine, timeout: 1).readRateLimits() }

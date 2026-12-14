@@ -18,12 +18,23 @@ final class LaunchPolicyTests: XCTestCase {
         XCTAssertEqual(LaunchPolicy.rejection(arguments: arguments, developmentBuild: false), "--verify-lyrics")
     }
 
+    func testUnrecognizedDevelopmentOptionsCannotFallThroughToLiveServices() {
+        for flag in ["--verify-music=output", "--verify", "--audit-resourcess",
+                     "--preview-unknown", "--expand-media=true", "--lock-card-preview=1"] {
+            for development in [false, true] {
+                XCTAssertEqual(LaunchPolicy.rejection(arguments: ["Valora", "--settings", flag],
+                                                      developmentBuild: development), flag)
+            }
+        }
+    }
+
     func testReleaseAllowsNormalLaunchArguments() {
         let normal = [
             ["Valora"],
             ["Valora", "--settings"],
             ["Valora", "--no-settings"],
             ["Valora", "-psn_0_12345"],
+            ["Valora", "--diagnostic", "/tmp/--verify-music.json"],
             ["Valora", "--settings", "--settings-page", "Lock Screen"]
         ]
         for arguments in normal {
@@ -34,6 +45,8 @@ final class LaunchPolicyTests: XCTestCase {
 
     func testDevelopmentBuildAcceptsEveryDevelopmentFlag() {
         for flag in LaunchPolicy.developmentFlags {
+            XCTAssertTrue(AppRuntimeDefaults.isQAMode(arguments: ["Valora", flag]))
+            XCTAssertNotEqual(AppRuntimeDefaults.startupMode(arguments: ["Valora", flag]), .production)
             XCTAssertNil(LaunchPolicy.rejection(arguments: ["Valora", flag], developmentBuild: true),
                          "development build must accept \(flag)")
         }

@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import XCTest
@@ -17,6 +18,7 @@ final class SeekProgressTests: XCTestCase {
         var commandResult = true
         var deferCompletion = false
         private(set) var commands: [[String]] = []
+        private(set) var expectedSnapshots: [SystemMediaSnapshot] = []
         private var pendingCompletions: [@MainActor (Bool) -> Void] = []
 
         func start() { if let initial { onSnapshot?(initial) } }
@@ -24,6 +26,7 @@ final class SeekProgressTests: XCTestCase {
         func perform(_ arguments: [String], expected: SystemMediaSnapshot, requireSameTrack: Bool,
                      completion: @escaping @MainActor (Bool) -> Void) {
             commands.append(arguments)
+            expectedSnapshots.append(expected)
             if deferCompletion {
                 pendingCompletions.append(completion)
             } else {
@@ -42,11 +45,11 @@ final class SeekProgressTests: XCTestCase {
         }
     }
 
-    private func snapshot(playing: Bool, elapsed: Double, identity: String = "track",
+    private func snapshot(playing: Bool, elapsed: Double, identity: String = "track", title: String = "Track",
                           duration: Double = 236,
                           timestamp: Double = Date().timeIntervalSince1970) -> SystemMediaSnapshot {
         SystemMediaSnapshot([
-            "bundleIdentifier": "com.test.player", "title": "Track", "artist": "Artist",
+            "bundleIdentifier": "com.test.player", "title": title, "artist": "Artist",
             "album": "Album", "durationMicros": Int(duration * 1_000_000),
             "elapsedTimeMicros": Int(elapsed * 1_000_000),
             "timestampEpochMicros": timestamp * 1_000_000,
@@ -70,6 +73,73 @@ final class SeekProgressTests: XCTestCase {
                                          tickScheduler: scheduler,
                                          seekConfirmationWindow: confirmationWindow)
         return (model, controller, system, scheduler, suite)
+    }
+
+    private func coveredTrack(_ color: NSColor, elapsed: Int = 12) throws -> SystemMediaSnapshot {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8,
+            bytesPerRow: 8, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(color.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        return try XCTUnwrap(SystemMediaSnapshot([
+            "bundleIdentifier": "com.test.player", "title": "Track", "artist": "Artist",
+            "album": "Album", "contentItemIdentifier": "track", "durationMicros": 236_000_000,
+            "elapsedTimeMicros": elapsed * 1_000_000, "playing": false,
+            "artworkData": png.base64EncodedString()
+        ]))
+    }
+
+    func testCommandsKeepTrackAndPositionWithoutRetainingArtwork() throws {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        let original = try coveredTrack(.red)
+        system.initial = original
+        controller.start()
+        XCTAssertNotNil(original.artwork)
+        XCTAssertNotNil(model.artwork)
+        system.deferCompletion = true
+        controller.command(4)
+        controller.seek(90)
+        XCTAssertEqual(system.expectedSnapshots.count, 2)
+        for expected in system.expectedSnapshots {
+            XCTAssertNil(expected.artwork)
+            XCTAssertEqual(expected.identity, original.identity)
+            XCTAssertEqual(expected.revisionIdentity, original.revisionIdentity)
+            XCTAssertEqual(expected.elapsed, original.elapsed)
+        }
+        XCTAssertEqual(model.elapsed, 90)
+        system.finishPending(false)
+        XCTAssertEqual(model.elapsed, original.elapsed)
+        XCTAssertNotNil(model.artwork)
+    }
+
+    func testCoverDedupStillHandlesReplacementGapsAndTrackChanges() throws {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        let red = try coveredTrack(.red)
+        let blue = try coveredTrack(.blue, elapsed: 15)
+        XCTAssertNotEqual(red.artwork, blue.artwork)
+        system.initial = red
+        controller.start()
+        let first = try XCTUnwrap(model.artwork)
+        let firstID = model.artworkIdentity
+        XCTAssertFalse(firstID.isEmpty)
+        system.push(try coveredTrack(.red, elapsed: 14))
+        XCTAssertTrue(model.artwork === first)
+        XCTAssertEqual(model.elapsed, 14)
+        system.push(blue)
+        let replacement = try XCTUnwrap(model.artwork)
+        XCTAssertFalse(replacement === first)
+        XCTAssertNotEqual(model.artworkIdentity, firstID)
+        system.push(snapshot(playing: false, elapsed: 16))
+        XCTAssertTrue(model.artwork === replacement, "a same-track gap retains the current cover")
+        system.push(blue)
+        XCTAssertNotNil(model.artwork)
+        system.push(snapshot(playing: false, elapsed: 0, identity: "next", title: "Next"))
+        XCTAssertNil(model.artwork)
+        XCTAssertEqual(model.artworkIdentity, "")
     }
 
     func testSeekShowsTheDroppedPositionImmediately() {
@@ -139,6 +209,37 @@ final class SeekProgressTests: XCTestCase {
             XCTAssertEqual(model.elapsed, 5, accuracy: 0.05,
                            "a new track owns the position, not the pending seek")
         }
+    }
+
+    func testOldSeekFailureCannotUndoNextSongsLyricCorrection() {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        controller.start()
+        system.deferCompletion = true
+        controller.seek(90)
+
+        // Song B's second report is one second behind its interpolated clock.
+        let stamp = Date().timeIntervalSince1970 - 0.05
+        system.push(snapshot(playing: true, elapsed: 0, identity: "b", title: "Song B", timestamp: stamp - 2))
+        system.push(snapshot(playing: true, elapsed: 1, identity: "b", title: "Song B", timestamp: stamp))
+        let before = model.progress.snapshot
+        XCTAssertNotNil(before.lyrics.correctionHold)
+        system.finishPending(false)
+        XCTAssertEqual(model.progress.snapshot, before)
+        XCTAssertNil(model.mediaError)
+    }
+
+    func testLateSeekFailureAfterConfirmationDoesNotRepublishOrReportError() {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        controller.start()
+        system.deferCompletion = true
+        controller.seek(90)
+        system.push(snapshot(playing: false, elapsed: 90.2))
+        let confirmed = model.progress.snapshot
+        system.finishPending(false)
+        XCTAssertEqual(model.progress.snapshot, confirmed)
+        XCTAssertNil(model.mediaError)
     }
 
     func testPlayingSeekKeepsAdvancingFromTheDroppedPosition() {

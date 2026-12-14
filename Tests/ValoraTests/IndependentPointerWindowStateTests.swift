@@ -18,8 +18,8 @@ final class IndependentPointerWindowStateTests: XCTestCase {
     private var model: AppModel!
     private var coordinator: WindowCoordinator!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.pointer-state.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -42,12 +42,12 @@ final class IndependentPointerWindowStateTests: XCTestCase {
         coordinator.start(trackPointer: false)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         coordinator?.cancelPendingHover()
         coordinator?.collapse()
         defaults.removePersistentDomain(forName: suite)
         coordinator = nil
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private var outsidePoint: CGPoint { CGPoint(x: 200, y: 500) }

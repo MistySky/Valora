@@ -2,6 +2,61 @@ import XCTest
 @testable import ReferenceCore
 
 final class LyricsTimelineTests: XCTestCase {
+    private func assertLookupMatchesScan(_ timeline: LyricTimeline, times: [TimeInterval],
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        for time in times {
+            var expected: Int?
+            if time.isFinite {
+                for index in timeline.lines.indices {
+                    guard timeline.lines[index].start <= time else { break }
+                    expected = index
+                }
+            }
+            XCTAssertEqual(timeline.index(at: time), expected, "sample \(time)", file: file, line: line)
+            XCTAssertEqual(timeline.line(at: time), expected.map { timeline.lines[$0] },
+                           "sample \(time)", file: file, line: line)
+        }
+    }
+
+    func testLookupMatchesScanAcrossTiesBlanksAndBackwardSeeks() {
+        let lines = [
+            LyricLine(start: 2, text: "first"),
+            LyricLine(start: 2, text: "second"),
+            LyricLine(start: 2, text: ""),
+            LyricLine(start: 4, text: "next"),
+            LyricLine(start: 9, text: "last")
+        ]
+        let samples: [TimeInterval] = [12, 9, 2, 1.99, 4, 3.99, 0, .infinity, -.infinity, .nan]
+        assertLookupMatchesScan(LyricTimeline(lines: []), times: samples)
+        assertLookupMatchesScan(LyricTimeline(lines: [lines[0]]), times: samples)
+        let timeline = LyricTimeline(lines: lines)
+        assertLookupMatchesScan(timeline, times: samples)
+        XCTAssertEqual(timeline.index(at: 2), 2)
+        XCTAssertEqual(timeline.line(at: 2)?.text, "")
+    }
+
+    func testDecodedIrregularStartsPreserveOriginalOrderAndPrefixLookup() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "+inf", negativeInfinity: "-inf", nan: "nan")
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "+inf", negativeInfinity: "-inf", nan: "nan")
+        let markers: [TimeInterval] = [4, .nan, .infinity, -.infinity]
+        for marker in markers {
+            let lines = [0.0, marker, 1.0, 2.0].enumerated().map {
+                LyricLine(start: $0.element, text: String($0.offset))
+            }
+            let legacy = try encoder.encode(["lines": lines])
+            let cached = try decoder.decode(LyricTimeline.self, from: legacy)
+            XCTAssertEqual(try encoder.encode(cached), legacy)
+            let samples: [TimeInterval] = [-1, 0, 1, 2, 4, 9, 2, .nan]
+            assertLookupMatchesScan(cached, times: samples)
+            assertLookupMatchesScan(LyricTimeline(lines: lines), times: samples)
+        }
+    }
+
     func testTimelineSortsStableAndFindsCurrentLine() {
         let timeline = LyricTimeline(lines: [
             LyricLine(start: 10, text: "later"),

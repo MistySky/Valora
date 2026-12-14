@@ -55,15 +55,25 @@ System Monitor, About. See `AGENTS.md` for the current per-page contract.
 ## Build
 
 ```sh
-VALORA_LYRICS_EXPERIMENT=1 ./scripts/build.sh --output-dir /private/tmp/valora-candidate
+./scripts/build.sh --output-dir /private/tmp/valora-candidate
 ```
 
-This builds the pinned MediaRemote adapter, the SwiftPM release binary and a
-signed `.app` in the given output directory. The build number is allocated
-automatically (`scripts/build_number.py`) and is monotonic; `--build` overrides
-are rejected. No network access, no install, no publishing.
+Use a new or empty directory. Omit `--output-dir` to get a unique folder in
+`/private/tmp`. The script prints the final app path. It builds the pinned
+MediaRemote adapter and the SwiftPM release executable locally, checks the
+inputs and signs with `Valora Self-Signed`. The app and `build-verification.json`
+appear together after verification. Existing output is preserved.
 
-The explicit lyrics flag selects the native renderer shipped in 1.1.0.
+The script selects `VALORA_LYRICS_EXPERIMENT=1`, the native lyrics renderer
+used in shipped builds. Setting another value stops packaging. The packager
+checks the compiled executable and records the renderer, input SHA-256 and
+signed executable SHA-256. Plain `swift build` still supports the SwiftUI
+comparison configuration.
+
+`scripts/build_number.py` allocates one number after input checks and nested
+framework signing. If final signing or publication fails, that number stays
+reserved. Manual `--build` overrides are rejected. Building does not install,
+launch or publish the app.
 
 ## Run
 
@@ -80,6 +90,9 @@ Verification suites, audits and previews are compiled only into debug builds
 ```sh
 swift build                      # debug, QA entry points available
 swift test --filter LaunchPolicyTests
+python3 -B scripts/test_package_safety.py  # isolated fixtures and simulated signing
+python3 -B scripts/test_package_entry.py
+python3 -B scripts/test_build_number.py
 ```
 
 QA modes use the isolated preference suite `com.wangqing.valora.qa` and never

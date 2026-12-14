@@ -162,6 +162,7 @@ private struct HoverPathKey: Equatable {
 
 @MainActor
 final class WindowCoordinator {
+    @MainActor
     private final class ScreenPanel {
         let id: String
         var display: DisplayDescriptor
@@ -192,12 +193,10 @@ final class WindowCoordinator {
             self.surfaceFrame = panel.frame
         }
 
-        @MainActor
         func markIgnoresMouseEventsDirty() {
             ignoresMouseEventsDirty = true
         }
 
-        @MainActor
         func setIgnoresMouseEvents(_ value: Bool) {
             if ignoresMouseEventsDirty {
                 lastIgnoresMouseEvents = panel.ignoresMouseEvents
@@ -431,9 +430,11 @@ final class WindowCoordinator {
         window.addChildWindow(sensor, ordered: .below)
         record.moveObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
-                guard let self, let window,
-                      let record = self.panels.first(where: { $0.panel === window }) else { return }
-                MainActor.assumeIsolated { self.anchorPanelTop(record) }
+                MainActor.assumeIsolated {
+                    guard let self, let window,
+                          let record = self.panels.first(where: { $0.panel === window }) else { return }
+                    self.anchorPanelTop(record)
+                }
             }
         return record
     }

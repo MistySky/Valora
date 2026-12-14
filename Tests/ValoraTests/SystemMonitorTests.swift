@@ -124,6 +124,23 @@ final class SystemMonitorTests: XCTestCase {
         }
     }
 
+    func testReleasingMonitorTearsDownBeforeQueuedSample() {
+        // No system sample may start before the monitor goes away.
+        let queue = DispatchQueue(label: "test.valora.monitor-release")
+        queue.suspend()
+        defer { queue.resume() }
+        let reader = GatedReader()
+        _ = reader.sample(applications: [])
+        var monitor: SystemMonitor? = SystemMonitor(reader: reader, sampleQueue: queue)
+        weak let released = monitor
+        monitor?.start()
+        XCTAssertEqual(monitor?.isSampling, true)
+        XCTAssertTrue(reader.hasCachedSample)
+        monitor = nil
+        XCTAssertNil(released)
+        XCTAssertFalse(reader.hasCachedSample)
+    }
+
     func testStoppingBeforeQueuedSampleReleasesSingleFlightAndDoesNotPublish() {
         let queue = DispatchQueue(label: "test.valora.monitor-stop-before-read")
         queue.suspend()

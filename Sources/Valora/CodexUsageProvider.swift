@@ -205,18 +205,23 @@ final class CodexUsageProvider {
         #endif
         generation &+= 1
         let requestGeneration = generation
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
+        let task = Task { @MainActor [weak self, readLimits] in
+            guard self != nil else { return }
             let result: Result<CodexRateLimits, Error>
             do {
                 try Task.checkCancellation()
-                result = .success(try await self.readLimits())
+                result = .success(try await readLimits())
             } catch {
                 result = .failure(error)
             }
-            self.finishRequest(requestGeneration, result: result)
+            self?.finishRequest(requestGeneration, result: result)
         }
         inFlight = task
+    }
+
+    isolated deinit {
+        scheduledRefresh?.cancel()
+        inFlight?.cancel()
     }
 
     private func finishRequest(_ requestGeneration: UInt64, result: Result<CodexRateLimits, Error>) {

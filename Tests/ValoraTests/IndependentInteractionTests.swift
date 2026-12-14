@@ -23,8 +23,8 @@ final class IndependentInteractionTests: XCTestCase {
     private var provider: InteractionLyrics!
     private var sound: ConnectivitySoundSpy!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.interaction.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.set(["showLyrics": true, "showOnDisplay": "All displays"], forKey: "referenceSettingsUI")
@@ -55,14 +55,14 @@ final class IndependentInteractionTests: XCTestCase {
         devices.verificationApply(snapshot([]))
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         lyrics.cancel()
         devices.stop()
         coordinator.cancelPendingHover()
         coordinator.collapse()
         coordinator.panel.orderOut(nil)
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func snapshot(_ items: [AudioDevice]) -> ConnectedAudioSnapshot {

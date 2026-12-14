@@ -276,6 +276,17 @@ final class MediaController {
         system.onError = nil
     }
 
+    isolated deinit {
+        // The unowned model may itself be tearing down. Only release resources
+        // still owned by this session, without calling stop() or invalidate().
+        if isActive {
+            tickToken?.cancel()
+            system.onSnapshot = nil
+            system.onError = nil
+            if systemStarted { system.stop() }
+        }
+    }
+
     func invalidate() {
         commandGeneration &+= 1
         seekGeneration &+= 1
@@ -285,8 +296,8 @@ final class MediaController {
         systemStarted = false
         retryNotBefore = 0
         systemSnapshot = nil
+        timeline = SystemMediaTimeline()
         lyricsTimeline = SystemMediaTimeline(for: .lyrics)
-        previousSystemArtwork = nil
     }
 
     func refresh() {
@@ -313,7 +324,6 @@ final class MediaController {
         model.mediaCanSeek = false; model.mediaCanSkip = false; model.mediaCanControl = false
         model.mediaRevisionIdentity = ""
         model.mediaError = error
-        previousSystemArtwork = nil
         model.lyricsController?.mediaMetadataChanged()
         model.presenter.mediaStateChanged()
     }
@@ -343,18 +353,21 @@ final class MediaController {
             if sameTrack && !confirmed {
                 stalePreSeekSnapshot = true
             } else {
+                // The source has settled this seek or moved to another track.
+                // A delayed command failure must not reset the new lyric clock.
+                seekGeneration &+= 1
                 pendingSeek = nil
             }
         }
         if !stalePreSeekSnapshot {
             updateTimelines(snapshot, at: now, seek: hadPendingSeek ? .confirmed : nil)
         }
-        systemSnapshot = snapshot
+        // Playback commands and seek recovery only need the source metadata.
+        systemSnapshot = snapshot.withoutArtwork()
         if changed && snapshot.artwork == nil { model.artwork = nil }
-        if let data = snapshot.artwork, changed || model.artwork == nil || data != previousSystemArtwork {
+        if let data = snapshot.artwork, changed || model.artwork == nil || !snapshot.hasSameArtwork(as: old) {
             model.artwork = ArtworkImage.prepare(data)
         }
-        previousSystemArtwork = snapshot.artwork
         // A full source event often only updates the playback anchor. Avoid
         // republishing unchanged metadata to every view/window coordinator.
         // Compare the live model (not the previous snapshot), so authoritative
@@ -378,8 +391,6 @@ final class MediaController {
         model.lyricsController?.mediaMetadataChanged()
         updateSongPeek()
     }
-
-    private var previousSystemArtwork: Data?
 
     private func updateSongPeek() {
         model.presenter.mediaStateChanged()

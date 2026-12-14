@@ -251,10 +251,10 @@ final class AppMemoryReader: AppMemoryReading {
     }
 
     nonisolated static func executablePath(for pid: pid_t) -> String? {
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 2)
+        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 2)
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard length > 0 else { return nil }
-        return String(cString: buffer)
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
     }
 
     nonisolated static func footprint(for pid: pid_t) -> UInt64? {

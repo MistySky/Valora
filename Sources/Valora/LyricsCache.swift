@@ -5,8 +5,14 @@ import ReferenceCore
 /// Bounded memory + disk cache for validated successful lyrics only.
 /// File names are hashes; no song text appears in the directory or filename.
 actor LyricsCache {
-    private struct Entry {
+    struct Record: Codable, Sendable {
         let result: LyricsFetchResult
+        /// Only a successful LRC fallback after a failed QRC attempt is provisional.
+        let retryWordTimingAfter: Date?
+    }
+
+    private struct Entry {
+        let record: Record
         let bytes: Int
     }
 
@@ -34,30 +40,39 @@ actor LyricsCache {
         return base.appendingPathComponent("com.wangqing.valora/Lyrics", isDirectory: true)
     }
 
-    func get(_ key: String) -> LyricsFetchResult? {
+    func get(_ key: String) -> Record? {
         if let entry = memory[key] {
             touch(key)
-            return entry.result
+            return entry.record
         }
         let url = fileURL(key)
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
               size <= memoryPayloadLimit,
               let data = try? Data(contentsOf: url),
-              let result = try? JSONDecoder().decode(LyricsFetchResult.self, from: data),
-              Self.isCacheable(result) else {
+              let record = Self.decode(data), Self.isCacheable(record.result) else {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        addMemory(key, result: result, bytes: data.count)
+        addMemory(key, record: record, bytes: data.count)
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-        return result
+        return record
     }
 
-    func put(_ key: String, result: LyricsFetchResult) {
-        guard Self.isCacheable(result),
-              let data = try? JSONEncoder().encode(result),
-              data.count <= memoryPayloadLimit else { return }
-        addMemory(key, result: result, bytes: data.count)
+    private static func decode(_ data: Data) -> Record? {
+        let decoder = JSONDecoder()
+        if let record = try? decoder.decode(Record.self, from: data) { return record }
+        // 2.0.2 did not distinguish a temporary outage from confirmed line-only
+        // lyrics. Give just those entries a chance to upgrade on their next use.
+        guard let legacy = try? decoder.decode(LyricsFetchResult.self, from: data) else { return nil }
+        if case .timed = legacy { return Record(result: legacy, retryWordTimingAfter: .distantPast) }
+        return Record(result: legacy, retryWordTimingAfter: nil)
+    }
+
+    func put(_ key: String, result: LyricsFetchResult, retryWordTimingAfter: Date? = nil) {
+        guard Self.isCacheable(result) else { return }
+        let record = Record(result: result, retryWordTimingAfter: retryWordTimingAfter)
+        guard let data = try? JSONEncoder().encode(record), data.count <= memoryPayloadLimit else { return }
+        addMemory(key, record: record, bytes: data.count)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = fileURL(key)
         // Data's atomic write creates a sibling temporary file and renames it.
@@ -83,9 +98,9 @@ actor LyricsCache {
         order.append(key)
     }
 
-    private func addMemory(_ key: String, result: LyricsFetchResult, bytes: Int) {
+    private func addMemory(_ key: String, record: Record, bytes: Int) {
         if let old = memory[key] { memoryBytes -= old.bytes }
-        memory[key] = Entry(result: result, bytes: bytes)
+        memory[key] = Entry(record: record, bytes: bytes)
         memoryBytes += bytes
         touch(key)
         while memory.count > memoryEntryLimit || memoryBytes > memoryPayloadLimit {
@@ -110,12 +125,12 @@ actor LyricsCache {
     }
 
     private func evictDiskIfNeeded() {
-        var files = diskFiles().sorted { $0.modified < $1.modified }
+        let files = diskFiles()
         var total = files.reduce(0) { $0 + $1.bytes }
-        while total > diskByteLimit, !files.isEmpty {
-            let oldest = files.removeFirst()
-            total -= oldest.bytes
-            try? FileManager.default.removeItem(at: oldest.url)
+        guard total > diskByteLimit else { return }
+        for oldest in files.sorted(by: { $0.modified < $1.modified }) {
+            if (try? FileManager.default.removeItem(at: oldest.url)) != nil { total -= oldest.bytes }
+            if total <= diskByteLimit { break }
         }
     }
 

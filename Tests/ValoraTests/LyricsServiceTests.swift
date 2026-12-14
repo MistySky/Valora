@@ -10,6 +10,7 @@ private actor FakeLyricsHTTPClient: LyricsHTTPClient {
     var searchData: Data
     var lyricData: Data
     var qrcData: Data?
+    var qrcStatus = 200
     var qrcDelayNanoseconds: UInt64 = 0
     var delayNanoseconds: UInt64 = 0
     var ignoreCancellation = false
@@ -36,7 +37,7 @@ private actor FakeLyricsHTTPClient: LyricsHTTPClient {
         }
         if request.url?.path.contains("lyric_download") == true {
             if qrcDelayNanoseconds > 0 { try await Task.sleep(nanoseconds: qrcDelayNanoseconds) }
-            return (qrcData ?? Data(), 200)
+            return (qrcData ?? Data(), qrcStatus)
         }
         return (lyricData, lyricStatus)
     }
@@ -61,8 +62,8 @@ final class LyricsServiceTests: XCTestCase {
     private var model: AppModel!
     private var cacheDirectory: URL!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.lyrics-service.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -79,21 +80,138 @@ final class LyricsServiceTests: XCTestCase {
             .appendingPathComponent("valora-lyrics-tests-\(UUID().uuidString)", isDirectory: true)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         try? FileManager.default.removeItem(at: cacheDirectory)
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
-    private func makeService(_ client: FakeLyricsHTTPClient) -> QQMusicLyricsService {
+    private func makeService(_ client: FakeLyricsHTTPClient, at date: Date = Date()) -> QQMusicLyricsService {
         QQMusicLyricsService(client: client,
             cache: LyricsCache(directory: cacheDirectory, memoryEntryLimit: 50,
                                memoryPayloadLimit: 5 * 1024 * 1024,
-                               diskByteLimit: 50 * 1024 * 1024))
+                               diskByteLimit: 50 * 1024 * 1024), now: { date })
     }
 
     private func request(_ title: String = "Track", duration: Double = 200) -> LyricsRequest {
         LyricsRequest(title: title, artist: "Artist", album: "Album", duration: duration)
+    }
+
+    private func wordFixture() throws -> Data {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("ReferenceCoreTests/Fixtures/qq-qrc-studio.hex")
+        let hex = try String(contentsOf: fixture, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Data(("<result>0</result><content><![CDATA[" + hex + "]]></content>").utf8)
+    }
+
+    func testTemporaryQRCFailureUpgradesAfterCooldownAcrossRestarts() async throws {
+        let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture())
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        await client.setQRC(status: 503)
+        let first = try await makeService(client, at: start).lyrics(for: request())
+        guard case .timed = first else { return XCTFail("expected usable lines during outage") }
+        await client.setQRC(data: try wordFixture())
+        let early = try await makeService(client, at: start.addingTimeInterval(299)).lyrics(for: request())
+        XCTAssertEqual(first, early)
+        let before = await client.calls
+        XCTAssertEqual(before.count, 3)
+        let recovered = try await makeService(client, at: start.addingTimeInterval(300)).lyrics(for: request())
+        guard case .wordTimed = recovered else { return XCTFail("expected word timing after cooldown") }
+        let later = try await makeService(client, at: start.addingTimeInterval(900)).lyrics(for: request())
+        XCTAssertEqual(recovered, later)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 5)
+        XCTAssertEqual(calls.filter { $0.path.contains("fcg_query_lyric_new") }.count, 1)
+    }
+
+    func testConfirmedNoQRCDoesNotTriggerAnotherSearch() async throws {
+        let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture(),
+                                          qrcData: Data("<result>-1</result>".utf8))
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let first = try await makeService(client, at: start).lyrics(for: request())
+        guard case .timed = first else { return XCTFail("expected line timing") }
+        let again = try await makeService(client, at: start.addingTimeInterval(86400)).lyrics(for: request())
+        XCTAssertEqual(first, again)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 3)
+    }
+
+    func testMissingNumericSongIDDoesNotConfirmLineOnlyTiming() async throws {
+        let missingID = String(decoding: searchFixture(), as: UTF8.self)
+            .replacingOccurrences(of: #""id":97773,"#, with: "")
+        let first = FakeLyricsHTTPClient(searchData: Data(missingID.utf8), lyricData: lyricFixture())
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let lines = try await makeService(first, at: start).lyrics(for: request())
+        guard case .timed = lines else { return XCTFail("a mid still permits LRC") }
+        let calls = await first.calls
+        XCTAssertEqual(calls.count, 2)
+        let restored = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture(),
+                                            qrcData: try wordFixture())
+        let next = try await makeService(restored, at: start.addingTimeInterval(300)).lyrics(for: request())
+        guard case .wordTimed = next else { return XCTFail("missing ID must be recoverable") }
+    }
+
+    func testMalformedQRCAndFailedRecheckKeepLinesAndRenewCooldown() async throws {
+        let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture(),
+                                          qrcData: Data("<result>0</result><content><![CDATA[XYZ]]></content>".utf8))
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let first = try await makeService(client, at: start).lyrics(for: request())
+        guard case .timed = first else { return XCTFail("expected line timing") }
+        await client.setSearchStatus(503)
+        let retry = makeService(client, at: start.addingTimeInterval(300))
+        let failed = try await retry.lyrics(for: request())
+        let repeated = try await retry.lyrics(for: request())
+        XCTAssertEqual(failed, first)
+        XCTAssertEqual(repeated, first)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 4)
+        await client.setSearchStatus(200)
+        await client.setQRC(data: try wordFixture())
+        let next = try await makeService(client, at: start.addingTimeInterval(600)).lyrics(for: request())
+        guard case .wordTimed = next else { return XCTFail("a failed recheck must remain recoverable") }
+    }
+
+    func testSlowRecheckReturnsCachedLinesInsideControllerDeadline() async throws {
+        let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture())
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let first = try await makeService(client, at: start).lyrics(for: request())
+        await client.setQRCDelay(4_000_000_000)
+        let retry = makeService(client, at: start.addingTimeInterval(300))
+        let clock = ContinuousClock()
+        let began = clock.now
+        let result = try await retry.lyrics(for: request())
+        XCTAssertLessThan(began.duration(to: clock.now), .seconds(3))
+        XCTAssertEqual(first, result)
+        let again = try await retry.lyrics(for: request())
+        XCTAssertEqual(again, first)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 5)
+    }
+
+    func testCancelledRecheckDoesNotPostponeFreshRequest() async throws {
+        let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture())
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        _ = try await makeService(client, at: start).lyrics(for: request())
+        await client.setQRCDelay(4_000_000_000)
+        let retry = makeService(client, at: start.addingTimeInterval(300))
+        let track = request()
+        let task = Task { try await retry.lyrics(for: track) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while await client.calls.count < 5, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 5)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("a cancelled recheck must not publish or start a cooldown")
+        } catch is CancellationError {}
+        await client.setQRCDelay(0)
+        await client.setQRC(data: try wordFixture())
+        let next = try await retry.lyrics(for: track)
+        guard case .wordTimed = next else { return XCTFail("fresh demand should upgrade immediately") }
     }
 
     func testServiceFetchesTimedLyricsAndCachesOnlySuccess() async throws {
@@ -139,11 +257,7 @@ final class LyricsServiceTests: XCTestCase {
     }
 
     func testCanceledQRCPhaseDoesNotFallBackToLRC() async throws {
-        let fixture = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("ReferenceCoreTests/Fixtures/qq-qrc-studio.hex")
-        let hex = try String(contentsOf: fixture, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        let qrc = Data(("<result>0</result><content><![CDATA[" + hex + "]]></content>").utf8)
+        let qrc = try wordFixture()
         let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture(), qrcData: qrc)
         await client.setQRCDelay(200_000_000)
         let service = makeService(client)
@@ -188,11 +302,7 @@ final class LyricsServiceTests: XCTestCase {
 
 
     func testServicePrefersRealQRCWordTimingOverLineLRC() async throws {
-        let fixture = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("ReferenceCoreTests/Fixtures/qq-qrc-studio.hex")
-        let hex = try String(contentsOf: fixture, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        let qrc = Data(("<result>0</result><content><![CDATA[" + hex + "]]></content>").utf8)
+        let qrc = try wordFixture()
         let client = FakeLyricsHTTPClient(searchData: searchFixture(), lyricData: lyricFixture(), qrcData: qrc)
         let service = makeService(client)
         let result = try await service.lyrics(for: request())
@@ -350,6 +460,10 @@ private actor DelayedLyricsProvider: LyricsProviding {
 }
 
 private extension FakeLyricsHTTPClient {
+    func setQRC(status: Int = 200, data: Data? = nil) {
+        qrcStatus = status
+        qrcData = data
+    }
     func setSearchStatus(_ status: Int) { searchStatus = status }
     func setDelay(_ nanoseconds: UInt64) { delayNanoseconds = nanoseconds }
 }

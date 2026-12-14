@@ -8,34 +8,8 @@ enum AppRuntimeDefaults {
     static let qaSuiteName = "com.wangqing.valora.qa"
     static let standardSuiteName = "standard"
 
-    private static let qaArguments: Set<String> = [
-        "--verify-music",
-        "--verify-multidisplay",
-        "--verify-lyrics",
-        "--verify-connectivity",
-        "--audit-fluidity",
-        "--audit-resources",
-        "--audit-resources-short",
-        "--verify-menubar",
-        "--verify-settings",
-        "--verify-system-media",
-        "--preview-music",
-        "--preview-settings",
-        "--preview-menu-modules",
-        "--audit-menubar-memory",
-        "--audit-calendar-popover",
-        "--audit-calendar-popover-fixed",
-        "--audit-calendar-fixed-window",
-        "--verify-calendar-parity",
-        // Development preview/inspection entries that are not part of the
-        // documented verify/audit suites but still must isolate preferences.
-        "--lock-card-preview",
-        "--expand-media",
-        "--preview-long-title"
-    ]
-
     static func isQAMode(arguments: [String]) -> Bool {
-        arguments.contains { qaArguments.contains($0) }
+        arguments.contains { LaunchPolicy.developmentFlags.contains($0) }
     }
 
     enum StartupMode: Equatable {

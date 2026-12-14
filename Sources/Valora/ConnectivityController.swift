@@ -52,7 +52,7 @@ final class ConnectivityController {
     private let nativeSource: Bool
     private let sound: any LowBatterySoundPlaying
     private let authorizationGate: () -> Bool
-    private let systemEvents = ConnectivitySystemEvents()
+    private let systemEvents: ConnectivitySystemEvents
     private var timer: Timer?
     private var queryTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -85,12 +85,14 @@ final class ConnectivityController {
     init(_ model: AppModel,
          source: any ConnectedAudioSource = NativeConnectedAudioSource(),
          sound: any LowBatterySoundPlaying = AppKitLowBatterySound(),
+         systemEvents: ConnectivitySystemEvents = ConnectivitySystemEvents(),
          authorizationGate: @escaping () -> Bool = { true },
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.model = model
         self.source = source
         self.nativeSource = source is NativeConnectedAudioSource
         self.sound = sound
+        self.systemEvents = systemEvents
         self.authorizationGate = authorizationGate
         self.clock = clock
         systemEvents.onConnect = { [weak self] address in
@@ -158,7 +160,7 @@ final class ConnectivityController {
     /// Manual/poll query entry. One in-flight query is a hard bound; a hung
     /// synchronous IOBluetooth read cannot create a second concurrent query.
     func refresh() {
-        guard started, model.settings.bluetoothEnabled, !model.previewMode, authorizationGate() else { return }
+        guard started, model.settings.bluetoothEnabled, !model.previewMode else { return }
         if queryTask != nil || queryInFlight {
             // A normal poll must not queue another read. Event-driven callers
             // set pendingRefresh before calling this; retain that one flag.
@@ -166,19 +168,17 @@ final class ConnectivityController {
         }
         // Register notifications only after the same authorization gate that
         // permits a read. Registration itself does not scan or query devices.
+        guard authorizationGate() else { return }
         if nativeSource { systemEvents.start() }
         pendingRefresh = false
         let generation = queryGeneration
-        let revision = eventRevision
         queryInFlight = true
-        queryTask = Task { @MainActor [weak self] in
+        queryTask = Task { @MainActor [weak self, source] in
+            guard let revision = self?.beginDeviceRead() else { return }
+            // A synchronous native read can outlive cancellation. Keep only
+            // its source alive while waiting, not the controller or its observers.
+            let snapshot = await source.snapshot()
             guard let self else { return }
-            if Task.isCancelled {
-                self.queryInFlight = false
-                if self.started, self.model.settings.bluetoothEnabled, self.pollingEnabled { self.refresh() }
-                return
-            }
-            let snapshot = await self.source.snapshot()
             let stillCurrent = !Task.isCancelled
                 && self.queryGeneration == generation
                 && self.model.settings.bluetoothEnabled
@@ -205,6 +205,26 @@ final class ConnectivityController {
                 self.refresh()
             }
         }
+    }
+
+    private func beginDeviceRead() -> UInt64? {
+        if Task.isCancelled {
+            queryInFlight = false
+            if started, model.settings.bluetoothEnabled, pollingEnabled { refresh() }
+            return nil
+        }
+        // Events already queued before the read are covered by this snapshot.
+        // Only an event arriving during the read requires a replacement.
+        if pendingRefresh {
+            pendingRefresh = false
+            // A later event must not inherit a now-revoked authorization.
+            guard authorizationGate() else {
+                queryTask = nil
+                queryInFlight = false
+                return nil
+            }
+        }
+        return eventRevision
     }
 
     /// QA seam: applies a synthetic read-only snapshot without touching the

@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import Foundation
 import ReferenceCore
 @testable import Valora
@@ -146,6 +147,50 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertEqual(provider.count, count, "no surface → no new request")
         controller.cancel()
+    }
+
+    func testTrackChangeWhileCardIsAbsentClearsOnlyStaleLyricsBeforeReturn() async {
+        let (model, _, suite) = makeModel(showLyrics: false, lockScreenLyrics: true)
+        defer { cleanup(suite) }
+        model.isSessionLocked = true
+        model.lockMusicCardVisible = true
+        let provider = RecordingLyricsProvider()
+        let controller = LyricsController(model: model, provider: provider)
+        defer { controller.cancel() }
+        let loadedA = XCTestExpectation(description: "A has a timeline")
+        let loadedB = XCTestExpectation(description: "B has a timeline")
+        let results = model.$lyrics.filter { $0.status == .ready }.sink { state in
+            switch state.identity?.title {
+            case "A": loadedA.fulfill()
+            case "B": loadedB.fulfill()
+            default: break
+            }
+        }
+        defer { results.cancel() }
+        controller.start()
+        let initial = await XCTWaiter.fulfillment(of: [loadedA], timeout: 2)
+        XCTAssertEqual(initial, .completed)
+        XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-A")
+
+        model.lockMusicCardVisible = false
+        // Demand changes are delivered on the main queue. Let the unsubscribe
+        // run before simulating the next complete system media snapshot.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        controller.mediaMetadataChanged()
+        XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-A")
+        model.title = "B"
+        controller.mediaMetadataChanged()
+        XCTAssertNil(model.lyrics.timeline, "the hidden card must release the previous track synchronously")
+        XCTAssertFalse(controller.verificationTaskIsActive)
+        XCTAssertEqual(provider.count, 1)
+        model.lockMusicCardVisible = true
+        XCTAssertNil(model.lyrics.timeline, "the first visible frame must not reuse A")
+        let restored = await XCTWaiter.fulfillment(of: [loadedB], timeout: 2)
+        XCTAssertEqual(restored, .completed)
+        XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-B")
+        XCTAssertEqual(provider.requestedTitles, ["A", "B"])
     }
 
     func testInterruptedLoadingResumesWhenSameLockCardReturns() async {
