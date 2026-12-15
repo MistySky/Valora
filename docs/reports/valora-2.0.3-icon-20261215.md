@@ -5,7 +5,7 @@
 ## 变动范围
 
 - [打包脚本](../../scripts/package.py)采用[白橙 ICNS](../../Resources/AppIcons/Listener/Valora-Listener-Ivory.icns)与[微倾模板](../../Resources/MenuBarIcon-Listener/)。ICNS 和三份 PNG 与用户选定的 3.0（126）包内资源逐字节相同。旧资源保留，菜单栏不再使用 `MenuBarIcon-User-v11`。
-- [版本参数](../../scripts/package_args.py)默认 2.0.3。README 同步两款图标的来源和 [2.0.3 下载链接](https://github.com/MistySky/Valora/releases/tag/v2.0.3)。
+- [版本参数](../../scripts/package_args.py)默认 2.0.3。README 同步两款图标的来源。用户随后指定由 [2.0.4](valora-2.0.4-lyrics-calendar-20261215.md) 一并交付图标与修复。
 - [AppDelegate](../../Sources/Valora/AppDelegate.swift)仅更新注释。[开发验证](../../Sources/Valora/Verification.swift)仅更新三条图标描述，避免误报旧 V 形图标。`statusBarImage()` 与 2.0.2、3.0 一致。`Tests`、`vendor`、`Package.swift` 和正式版的程序逻辑未改动。
 
 ## 验证
@@ -21,7 +21,7 @@ macOS 27.2.1（26B131），Apple Silicon，Swift 6.4.2，`VALORA_LYRICS_EXPERIME
 
 ## 交付范围
 
-发布标签 `v2.0.3` 对应 `codex/2.0.0-idle-notch` 的发布提交。沿用已验证的 128 安装包。附件为 ARM64 DMG、公开构建清单和 SHA-256 校验文件。公开清单仅列出版本、构建、平台、签名和校验信息。
+标签 `v2.0.3` 对应 `codex/2.0.0-idle-notch` 的图标基线 `9bc56b5`。128 安装包、构建清单和 SHA-256 校验文件保留在未发布的草稿中。
 
 最低 macOS 27.0，使用 `Valora Self-Signed` 签名，未公证。验收前后均为 `/Applications/Valora.app` 的 2.0.2（121）单实例。未启动 2.0.3 常规界面，未重测播放、锁屏和交互。未替换 Brew 安装。3.0 的开发分支单独维护，本次发布不合入 `main`。
 

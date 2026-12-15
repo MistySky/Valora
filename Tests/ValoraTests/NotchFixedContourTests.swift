@@ -137,8 +137,117 @@ final class NotchFixedContourTests: XCTestCase {
         checkSwitch(lyricHeight: 0)
         defaults.set(["showLyrics": true], forKey: "referenceSettingsUI")
         settings.reloadPreferences()
-        model.lyrics = LyricsDisplayState(status: .loading, identity: nil)
-        checkSwitch(lyricHeight: 0)
+        for status in [LyricsDisplayStatus.idle, .loading, .noLyrics, .instrumental, .unsynchronized, .unavailable] {
+            model.lyrics = LyricsDisplayState(status: status)
+            checkSwitch(lyricHeight: 40)
+        }
+    }
+
+    func testExpandedPlayerKeepsItsOutlineUntilLyricsOrMusicIsDisabled() {
+        let (model, settings, defaults) = makeModel(eligible: true)
+        _ = model.presentation.begin(expanding: true)
+        model.showsOutputVolume = true
+        model.lyrics = LyricsDisplayState(status: .ready, timeline: timeline(["上一首"]))
+        let size = model.visibleSize
+        let bounds = pathBounds(model)
+        XCTAssertEqual(size.height, model.expandedSize.height + 32 + 40)
+
+        model.title = "Next track"
+        for state in [
+            LyricsDisplayState(status: .loading),
+            LyricsDisplayState(status: .unavailable),
+            LyricsDisplayState(status: .ready, timeline: timeline([])),
+            LyricsDisplayState(status: .ready, timeline: timeline([""])),
+            LyricsDisplayState(status: .ready, timeline: timeline([String(repeating: "长歌词", count: 24)]))
+        ] {
+            model.lyrics = state
+            XCTAssertEqual(model.visibleSize, size)
+            XCTAssertEqual(pathBounds(model), bounds)
+        }
+        model.lyrics = LyricsDisplayState(status: .noLyrics)
+        model.playing = false
+        XCTAssertEqual(model.visibleSize, size)
+        model.screenHidden = true
+        XCTAssertEqual(model.expandedLyricsHeightAddition, 0)
+        model.screenHidden = false
+        defaults.set(["showLyrics": false], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        XCTAssertEqual(model.visibleSize.height, size.height - 40)
+        defaults.set(["showLyrics": true], forKey: "referenceSettingsUI")
+        settings.reloadPreferences()
+        XCTAssertEqual(model.visibleSize, size)
+        model.title = "暂无播放"
+        XCTAssertEqual(model.expandedLyricsHeightAddition, 0)
+    }
+
+    func testDesktopNoteIsCenteredWhileWaitingForText() throws {
+        let (model, _, _) = makeModel()
+        model.playing = false
+        let rows = VStack(spacing: 0) {
+            DesktopLyricsRow(model: model, width: 309)
+            DesktopLyricsRow(model: model, width: 160)
+            DesktopLyricsRow(model: model, width: 120, rowHeight: 30, showsNote: false, horizontalInset: 10)
+        }.background(.black)
+        let host = NSHostingView(rootView: rows)
+        let frame = NSRect(x: -20000, y: -20000, width: 345, height: 94)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.contentView = nil; window.close() }
+
+        func checkNotes(_ state: LyricsDisplayState) throws {
+            model.lyrics = state
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scale = CGFloat(rep.pixelsHigh) / 94
+            for y in [16, 48, 79] {
+                var left = rep.pixelsWide, right = -1
+                for row in Int(CGFloat(y - 11) * scale)..<Int(CGFloat(y + 11) * scale) {
+                    for x in 0..<rep.pixelsWide {
+                        guard let pixel = rep.colorAt(x: x, y: row)?.usingColorSpace(.sRGB),
+                              pixel.alphaComponent * pixel.redComponent > 0.15 else { continue }
+                        left = min(left, x)
+                        right = max(right, x)
+                    }
+                }
+                let context = "\(state.status) row at \(y)"
+                XCTAssertGreaterThan(right - left, 2, context)
+                XCTAssertLessThan(CGFloat(right - left) / scale, 14, context)
+                XCTAssertEqual(CGFloat(left + right + 1) / 2, CGFloat(rep.pixelsWide) / 2,
+                               accuracy: 1.0 * scale, context)
+            }
+        }
+
+        try checkNotes(LyricsDisplayState(status: .loading))
+        try checkNotes(LyricsDisplayState(status: .ready, timeline: LyricTimeline(lines: [
+            LyricLine(start: 8, text: "第一句")
+        ])))
+        try checkNotes(LyricsDisplayState(status: .ready, timeline: timeline(["", "下一句"])))
+        try checkNotes(LyricsDisplayState(status: .unavailable))
+
+        #if VALORA_LYRICS_EXPERIMENT
+        func renderers(_ view: NSView) -> [NativeLyricsRowView] {
+            if let row = view as? NativeLyricsRowView { return [row] }
+            return view.subviews.flatMap { renderers($0) }
+        }
+        XCTAssertTrue(renderers(host).isEmpty, "Missing lyrics must not keep a renderer running")
+        model.playbackRate = 1
+        model.playing = true
+        model.setElapsed(0, sampledAt: Date())
+        model.lyrics = LyricsDisplayState(status: .ready, timeline: LyricTimeline(lines: [
+            LyricLine(start: 0.4, text: "第一句"),
+            LyricLine(start: 0.9, text: ""),
+            LyricLine(start: 1.4, text: "下一句")
+        ]))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+        XCTAssertEqual(renderers(host).map { $0.debugLine?.text }, Array(repeating: "第一句", count: 3))
+        RunLoop.main.run(until: Date().addingTimeInterval(1.1))
+        XCTAssertEqual(renderers(host).map { $0.debugLine?.text }, Array(repeating: "下一句", count: 3))
+        XCTAssertEqual(model.elapsed, 0, "The lyric clock must advance without a new media sample")
+        #endif
     }
 
     func testExplicitSettingsAndSurfaceChangesStillChangeGeometry() {

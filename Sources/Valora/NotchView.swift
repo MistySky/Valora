@@ -123,13 +123,11 @@ struct NotchView: View {
                             // Keep artwork/glyph proportions while the black
                             // cutout stretches more vertically on hover.
                             .scaleEffect(x:1,y:localHoverScale.width/localHoverScale.height)
-                        if allowsDynamic, !expanded, !model.isLockStage, model.showsMusicActivity,
-                           model.showsCompactLyrics
-                            || (!settings.musicPreferences.showLyrics && model.songPeek.visible) {
-                            if model.showsCompactLyrics, model.notchSurfaceOnScreen, !lockSurface {
+                        if allowsDynamic, !expanded, !model.isLockStage, model.showsMusicActivity {
+                            if model.reservesCompactLyricsSlot, model.notchSurfaceOnScreen, !lockSurface {
                                 DesktopLyricsRow(model:model, width:max(1, width-36),
                                                  auditRole:compactOnly ? "desktop-passive" : "desktop-active")
-                            } else {
+                            } else if !settings.musicPreferences.showLyrics && model.songPeek.visible {
                                 HStack(spacing:5) {
                                     Image(systemName:"music.note").font(.system(size:11,weight:.semibold))
                                     Text(model.displayTitle + (displayArtist.isEmpty ? "" : " · " + displayArtist))
@@ -230,7 +228,7 @@ struct NotchView: View {
                 } else { Color.clear }
             }.frame(width:max(0,(width-nativeNotchSize.width)/2))
             Group {
-                if !lockSurface, allowsDynamic, model.showsInlineLyrics, model.notchSurfaceOnScreen {
+                if !lockSurface, allowsDynamic, model.reservesInlineLyricsSlot, model.notchSurfaceOnScreen {
                     DesktopLyricsRow(model: model, width: max(1, nativeNotchSize.width - 20),
                                      rowHeight: nativeNotchSize.height, showsNote: false,
                                      horizontalInset: 10, auditRole: "desktop-inline")
@@ -267,7 +265,7 @@ struct NotchView: View {
                 compensatesForNotch:model.notchGeometry.hasPhysicalNotch,
                 active:model.presentation.acceptsExpandedInteraction,showsVolume:$model.showsOutputVolume,
                 onShowMonitor: monitorButtonAction)
-            if model.showsLyricsInExpanded {
+            if lockSurface ? model.showsLyricsInExpanded : model.reservesDesktopLyricsSlot {
                 if lockSurface {
                     CompactLyricsView(model:model, width:max(1, model.expandedSize.width-36),
                                       auditRole:compactOnly ? "desktop-passive" : "desktop-expanded")

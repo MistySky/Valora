@@ -9,12 +9,16 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.3 release](https://github.com/MistySky/Valora/releases/tag/v2.0.3).
+- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.4 release](https://github.com/MistySky/Valora/releases/tag/v2.0.4).
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
 
 ## Scope
+
+### 2.0.4
+
+When desktop lyrics are enabled, the player keeps the lyric row in place while a song is active. A centered music note fills the space during loading, when lyrics are unavailable and between lines. The menu bar calendar opens on today's date and month each time.
 
 ### 2.0.3
 
