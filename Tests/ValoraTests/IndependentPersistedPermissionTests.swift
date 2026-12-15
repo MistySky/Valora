@@ -23,7 +23,6 @@ final class IndependentPersistedPermissionTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = RevivalSettings(defaults: defaults)
         let draft = SettingsDraft(defaults: defaults)
-        let model = AppModel(settings: settings)
         let navigation = SettingsNavigation()
         var registers = 0
         var unregisters = 0
@@ -36,7 +35,7 @@ final class IndependentPersistedPermissionTests: XCTestCase {
         settings.bluetoothEnabled = false
         draft.binding("enableCalendar", false).wrappedValue = false
         draft.binding("launchAtLogin", false).wrappedValue = true
-        let view = SettingsView(model: model, settings: settings, navigation: navigation,
+        let view = SettingsView(settings: settings, navigation: navigation,
                                 draft: draft, permissions: permissions)
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(x: 0, y: 0, width: 620, height: 687)
@@ -117,7 +116,6 @@ final class IndependentPersistedPermissionTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = RevivalSettings(defaults: defaults)
         let draft = SettingsDraft(defaults: defaults)
-        let model = AppModel(settings: settings)
         let navigation = SettingsNavigation()
         let permissions = AppPermissions(bluetooth: .denied,
                                          loginItem: .requiresApproval,
@@ -125,7 +123,7 @@ final class IndependentPersistedPermissionTests: XCTestCase {
         settings.bluetoothEnabled = true
         draft.binding("enableCalendar", false).wrappedValue = true
         draft.binding("launchAtLogin", false).wrappedValue = true
-        let view = SettingsView(model: model, settings: settings, navigation: navigation,
+        let view = SettingsView(settings: settings, navigation: navigation,
                                 draft: draft, permissions: permissions)
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(x: 0, y: 0, width: 620, height: 687)

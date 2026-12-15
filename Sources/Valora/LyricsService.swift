@@ -5,21 +5,29 @@ protocol LyricsHTTPClient: Sendable {
     func data(for request: URLRequest) async throws -> (Data, Int)
 }
 
-struct URLSessionLyricsHTTPClient: LyricsHTTPClient, Sendable {
-    private let session: URLSession
+actor URLSessionLyricsHTTPClient: LyricsHTTPClient {
+    private var session: URLSession?
 
-    init() {
+    /// A disk-cache hit requires no network session or URL response cache.
+    private func currentSession() -> URLSession {
+        if let session { return session }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 10
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
-        session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration)
+        self.session = session
+        return session
     }
 
+    deinit { session?.invalidateAndCancel() }
+
     func data(for request: URLRequest) async throws -> (Data, Int) {
-        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        let (data, response) = try await currentSession().data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw LyricsFetchError.invalidResponse
         }
@@ -60,7 +68,7 @@ actor QQMusicLyricsService: LyricsProviding {
 
     func lyrics(for request: LyricsRequest) async throws -> LyricsFetchResult {
         try Task.checkCancellation()
-        let key = Self.cacheKey(request)
+        let key = request.identity.cacheKey
         let cached = await cache.get(key)
         try Task.checkCancellation()
         if let cached, (cached.retryWordTimingAfter ?? .distantFuture) > now() {
@@ -104,12 +112,6 @@ actor QQMusicLyricsService: LyricsProviding {
             if inFlight[request]?.id == id { inFlight[request] = nil }
             throw error
         }
-    }
-
-    private static func cacheKey(_ request: LyricsRequest) -> String {
-        let identity = request.identity
-        return [identity.title, identity.artist, identity.album,
-                String(identity.durationSeconds)].joined(separator: "\u{0}")
     }
 
     // A later request can upgrade provisional lines, without polling during a

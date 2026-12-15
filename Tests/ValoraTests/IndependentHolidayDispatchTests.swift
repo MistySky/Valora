@@ -52,6 +52,7 @@ final class IndependentHolidayDispatchTests: XCTestCase {
         enabled = true
         model.refreshCalendarHolidays()
         XCTAssertEqual(creations, 2)
+        for _ in 0..<30 where !provider.hasHolidayCalendar { await Task.yield() }
         XCTAssertTrue(provider.hasHolidayCalendar)
         model.stop()
     }

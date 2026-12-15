@@ -28,6 +28,10 @@ final class MediaScheduleTests: XCTestCase {
         private(set) var starts = 0
         private(set) var stops = 0
         func start() { starts += 1 }
+        func play(_ title: String = "Track") {
+            onSnapshot?(SystemMediaSnapshot(["bundleIdentifier": "test.player", "title": title,
+                                             "durationMicros": 180_000_000, "playing": true]))
+        }
         func stop() { stops += 1 }
         func perform(_ arguments: [String], expected: SystemMediaSnapshot, requireSameTrack: Bool,
                      completion: @escaping @MainActor (Bool) -> Void) { completion(false) }
@@ -67,9 +71,12 @@ final class MediaScheduleTests: XCTestCase {
         weak var retired: MediaController?
         do {
             let model = AppModel(settings: RevivalSettings(defaults: defaults))
-            model.media = MediaController(model, system: source, tickScheduler: scheduler)
-            retired = model.media
-            model.media.start()
+            let media = MediaController(model, system: source, tickScheduler: scheduler)
+            model.media = media
+            retired = media
+            media.start()
+            XCTAssertEqual(scheduler.liveCount, 0)
+            source.play()
             XCTAssertEqual(scheduler.liveCount, 1)
             XCTAssertEqual(source.starts, 1)
             XCTAssertEqual(source.stops, 0)
@@ -98,9 +105,10 @@ final class MediaScheduleTests: XCTestCase {
         defer { withExtendedLifetime(model) { current.stop() } }
         old = nil
         XCTAssertEqual(source.stops, 1)
-        XCTAssertEqual(scheduler.liveCount, 1)
+        XCTAssertEqual(scheduler.liveCount, 0)
         XCTAssertNotNil(source.onError)
-        source.onSnapshot?(SystemMediaSnapshot(["bundleIdentifier": "test.player", "title": "Current"]))
+        source.play("Current")
+        XCTAssertEqual(scheduler.liveCount, 1)
         XCTAssertEqual(model.title, "Current")
     }
 
@@ -140,6 +148,8 @@ final class MediaScheduleTests: XCTestCase {
         controller.start()
         settings.nowPlayingEnabled = true
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(scheduler.liveCount, 0)
+        system.play()
         XCTAssertEqual(scheduler.liveCount, 1)
         XCTAssertGreaterThanOrEqual(system.starts, 1)
 
@@ -151,17 +161,20 @@ final class MediaScheduleTests: XCTestCase {
 
         settings.nowPlayingEnabled = true
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(scheduler.liveCount, 1, "re-enabling restores exactly one tick")
+        XCTAssertEqual(scheduler.liveCount, 0)
+        system.play()
+        XCTAssertEqual(scheduler.liveCount, 1, "resuming playback restores exactly one tick")
         XCTAssertEqual(scheduler.tokens.count, 2, "no stacking: one token per enable")
         controller.stop()
         }
     }
 
     func testRepeatedStartDoesNotStackTicks() {
-        let (model, _, controller, scheduler, _, suite) = make(enabled: true)
+        let (model, _, controller, scheduler, system, suite) = make(enabled: true)
         withExtendedLifetime(model) {
         defer { UserDefaults().removePersistentDomain(forName: suite) }
         controller.start()
+        system.play()
         controller.start()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(scheduler.liveCount, 1)

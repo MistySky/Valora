@@ -108,13 +108,14 @@ final class AppPermissions: ObservableObject {
     var canOpenBluetoothSettings: Bool { bluetooth == .denied || bluetooth == .restricted }
 
     func refresh() {
+        // A fixed preview has no external state to refresh, including EventKit.
+        guard !injected || refreshStateProvider != nil else { return }
         let nextBluetooth: PermissionAccess
         let nextLogin: LoginItemAccess
         let nextCalendar = calendarProvider.status
         if let refreshStateProvider {
             (nextBluetooth, nextLogin) = refreshStateProvider()
         } else {
-            guard !injected else { return }
             (nextBluetooth, nextLogin) = (Self.currentBluetooth, Self.currentLoginItem)
         }
         if bluetooth != nextBluetooth { bluetooth = nextBluetooth }

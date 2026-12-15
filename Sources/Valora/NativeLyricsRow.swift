@@ -1,5 +1,6 @@
 #if VALORA_DEVELOPMENT || VALORA_LYRICS_EXPERIMENT
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 import ReferenceCore
@@ -77,40 +78,48 @@ private struct StaticLyricText: View {
     }
 }
 
-/// Owner-held desktop text preparation host. One NSHostingView and one
-/// offscreen NSWindow live for the row owner's lifetime; each real line only
-/// produces its two immutable images. Keyed children borrow the results and
-/// never create their own capture window.
+/// Desktop children share their owner's preparer. A standalone row (including
+/// the lock card) owns its own. Both allocate the capture host on first use.
 @MainActor
 final class NativeLyricsTextPreparer {
-    private let textHost = NSHostingView(rootView: StaticLyricText(text: "", color: .gray))
+    private var textHost: NSHostingView<StaticLyricText>?
     private var textHostWindow: NSWindow?
-    private var textHostContainer: NSView?
     var isAvailable = true
     private(set) var windowCreations = 0
     private(set) var windowCloses = 0
     private(set) var imageBuilds = 0
     private(set) var hostingLayouts = 0
+    private(set) var rootViewUpdates = 0
+    private(set) var imageRenderCalls = 0
+    var hasHostingWindow: Bool { textHost?.window != nil }
     var debugFailImageRender: Set<Int> = []
+    #if VALORA_DEVELOPMENT
+    var debugPrepareImages: (() -> (CGImage, CGImage, CGSize)?)?
+    #endif
 
     func prepare(text: String, rowHeight: CGFloat, accent: NSColor,
                  scale: CGFloat) -> (CGImage, CGImage, CGSize)? {
         guard isAvailable else { return nil }
-        prepareWindow()
+        #if VALORA_DEVELOPMENT
+        if let debugPrepareImages { return debugPrepareImages() }
+        #endif
+        let textHost = prepareWindow()
         textHost.rootView = StaticLyricText(text: text, color: .gray)
+        rootViewUpdates += 1
         textHost.frame = CGRect(x: 0, y: 0, width: 900, height: max(1, rowHeight))
         textHost.layoutSubtreeIfNeeded()
         hostingLayouts += 1
         let measured = textHost.fittingSize
         guard measured.width > 0, measured.height > 0 else { return nil }
         let imageSize = CGSize(width: measured.width, height: rowHeight)
+        imageRenderCalls = 0
         guard let base = render(StaticLyricText(text: text, color: .gray,
                                                 rowHeight: rowHeight),
-                                size: imageSize, scale: scale, call: 1),
+                                in: textHost, size: imageSize, scale: scale),
               let accentImage = render(StaticLyricText(text: text,
                                                        color: Color(nsColor: accent),
                                                        rowHeight: rowHeight),
-                                       size: imageSize, scale: scale, call: 2) else {
+                                       in: textHost, size: imageSize, scale: scale) else {
             return nil
         }
         return (base, accentImage, imageSize)
@@ -118,17 +127,20 @@ final class NativeLyricsTextPreparer {
 
     func close() {
         guard let window = textHostWindow else { return }
-        textHost.removeFromSuperview()
+        textHostWindow = nil
+        textHost?.removeFromSuperview()
+        textHost = nil
         window.contentView = nil
         window.close()
-        textHostWindow = nil
-        textHostContainer = nil
         windowCloses += 1
-        NativeLyricsRowView.noteSharedCaptureWindowClosed()
+        NativeLyricsRowView.noteCaptureWindowClosed()
     }
 
-    private func prepareWindow() {
-        guard textHostWindow == nil else { return }
+    isolated deinit { close() }
+
+    private func prepareWindow() -> NSHostingView<StaticLyricText> {
+        if let textHost { return textHost }
+        let textHost = NSHostingView(rootView: StaticLyricText(text: "", color: .gray))
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 40))
         container.addSubview(textHost)
         let window = NSWindow(contentRect: container.frame, styleMask: .borderless,
@@ -138,16 +150,18 @@ final class NativeLyricsTextPreparer {
         window.contentView = container
         window.orderFrontRegardless()
         textHostWindow = window
-        textHostContainer = container
+        self.textHost = textHost
         windowCreations += 1
-        NativeLyricsRowView.noteSharedCaptureWindowCreated()
+        NativeLyricsRowView.noteCaptureWindowCreated()
+        return textHost
     }
 
-    private func render(_ view: StaticLyricText, size: CGSize,
-                        scale: CGFloat, call: Int) -> CGImage? {
-        if debugFailImageRender.contains(call) { return nil }
-        prepareWindow()
+    private func render(_ view: StaticLyricText, in textHost: NSHostingView<StaticLyricText>,
+                        size: CGSize, scale: CGFloat) -> CGImage? {
+        imageRenderCalls += 1
+        if debugFailImageRender.contains(imageRenderCalls) { return nil }
         textHost.rootView = view
+        rootViewUpdates += 1
         textHost.frame = CGRect(origin: .zero, size: size)
         textHost.layoutSubtreeIfNeeded()
         hostingLayouts += 1
@@ -175,13 +189,17 @@ final class NativeLyricsRowView: NSView {
     private let baseImageLayer = CALayer()
     private let accentImageLayer = CALayer()
     private let maskLayer = CALayer()
-    private lazy var textHost = NSHostingView(rootView: StaticLyricText(text: "", color: .gray))
-    private var textHostWindow: NSWindow?
-    private var textHostContainer: NSView?
+    private var localPreparer: NativeLyricsTextPreparer?
 
     private var snapshot: NativeLyricsRowSnapshot?
     private var line: LyricLine?
     private var metrics: LyricsLineMetrics?
+    private var nextLineStart: TimeInterval?
+    private var selectedInterval: Range<TimeInterval>?
+    #if VALORA_DEVELOPMENT
+    private(set) var debugLineLookups = 0
+    #endif
+    private var finishedFinalWord = false
     private var lineEnd: TimeInterval = 0
     private var textSize: CGSize = .zero
 
@@ -218,6 +236,9 @@ final class NativeLyricsRowView: NSView {
     private var active = false
     private var stopped = false
     private var retired = false
+    private weak var displayPower: LyricsDisplayPower?
+    private var powerObservation: AnyCancellable?
+    private var displaysAsleep = false
     private var hasRenderedLine = false
     private var boundaryWake: Timer?
     private var boundaryDeadlineUptime: TimeInterval?
@@ -237,7 +258,7 @@ final class NativeLyricsRowView: NSView {
 
     private(set) var imageRenderFailed = false
     private(set) var imageRenderFailures = 0
-    private(set) var imageRenderCalls = 0
+    var imageRenderCalls: Int { localPreparer?.imageRenderCalls ?? 0 }
     var debugFailImageRender: Set<Int> = []
     private var retryImagesOnNextSync = false
 
@@ -271,7 +292,10 @@ final class NativeLyricsRowView: NSView {
             layer !== lineContainer && layer.sublayers?.contains { $0.contents != nil } == true
         } ?? false
     }
-    var debugHostingViewInWindow: Bool { textHost.window != nil }
+    var debugHostingViewInWindow: Bool { localPreparer?.hasHostingWindow == true }
+    #if VALORA_DEVELOPMENT
+    var debugHasTimeline: Bool { snapshot?.timeline != nil }
+    #endif
     var debugImageRenderFailed: Bool { imageRenderFailed }
     var debugContainerPosition: CGPoint { lineContainer.position }
     var debugImageLayerPosition: CGPoint { baseImageLayer.position }
@@ -286,11 +310,11 @@ final class NativeLyricsRowView: NSView {
     private(set) var layoutPasses = 0
     private(set) var lineSwitchAnimations = 0
     private(set) var lastLineKey = ""
-    private(set) var imageBuilds = 0
-    private(set) var hostingLayouts = 0
-    private(set) var rootViewUpdates = 0
-    private(set) var captureWindowCreations = 0
-    private(set) var captureWindowCloses = 0
+    var imageBuilds: Int { localPreparer?.imageBuilds ?? 0 }
+    var hostingLayouts: Int { localPreparer?.hostingLayouts ?? 0 }
+    var rootViewUpdates: Int { localPreparer?.rootViewUpdates ?? 0 }
+    var captureWindowCreations: Int { localPreparer?.windowCreations ?? 0 }
+    var captureWindowCloses: Int { localPreparer?.windowCloses ?? 0 }
     /// Diagnostics-only counters; cheap integers, no rendering work.
     var diagnosticRole = "unknown"
     #if VALORA_LYRICS_EXPERIMENT
@@ -314,8 +338,8 @@ final class NativeLyricsRowView: NSView {
     private(set) var switchCount = 0
     static private(set) var liveCaptureWindows = 0
     static var debugLiveCaptureWindows: Int { liveCaptureWindows }
-    static func noteSharedCaptureWindowCreated() { liveCaptureWindows += 1 }
-    static func noteSharedCaptureWindowClosed() {
+    fileprivate static func noteCaptureWindowCreated() { liveCaptureWindows += 1 }
+    fileprivate static func noteCaptureWindowClosed() {
         liveCaptureWindows = max(0, liveCaptureWindows - 1)
     }
 
@@ -353,6 +377,23 @@ final class NativeLyricsRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// The window's SwiftUI update can be deferred while displays sleep.
+    /// Stop both native timers synchronously without ending a presentation
+    /// or changing the row's independent visibility and transition state.
+    func bindDisplayPower(_ power: LyricsDisplayPower) {
+        guard !retired, displayPower !== power else { return }
+        displayPower = power
+        powerObservation = power.$asleep.sink { [weak self] asleep in
+            guard let self, !self.retired, self.displaysAsleep != asleep else { return }
+            self.displaysAsleep = asleep
+            if asleep {
+                self.cancelClockWork()
+            } else if self.active {
+                self.update(at: self.currentDisplayTime())
+            }
+        }
+    }
+
     func setActive(_ value: Bool) {
         guard !retired else { return }
         let wasActive = active
@@ -381,7 +422,7 @@ final class NativeLyricsRowView: NSView {
             switchGeneration &+= 1
         }
         retryImagesOnNextSync = true
-        update(at: displayTime(for: snapshot))
+        update(at: displayTime(for: snapshot), snapshotChanged: true)
         retryImagesOnNextSync = false
     }
 
@@ -396,10 +437,13 @@ final class NativeLyricsRowView: NSView {
         retired = true
         active = false
         stopped = true
-        boundaryWake?.invalidate()
-        boundaryWake = nil
-        boundaryDeadlineUptime = nil
-        unregisterFromFrameClock()
+        powerObservation = nil
+        displayPower = nil
+        displaysAsleep = false
+        cancelClockWork()
+        // The removal transition owns the rendered line, never the whole
+        // track. A retired child will not select another line.
+        snapshot?.timeline = nil
         onLineChange = nil
         onSwitchOutgoing = nil
         onContentWidthChange = nil
@@ -416,6 +460,7 @@ final class NativeLyricsRowView: NSView {
 
     /// Isolated harness: pretend the surface moved to another backing scale.
     func debugSetBackingScale(_ scale: CGFloat) {
+        guard !retired else { return }
         injectedScale = scale
         guard let snapshot else { return }
         synchronizeDrawing(snapshot)
@@ -428,23 +473,32 @@ final class NativeLyricsRowView: NSView {
         return currentDisplayTime()
     }
 
-    private func update(at date: Date) {
+    private func update(at date: Date, snapshotChanged: Bool = false) {
         guard !retired else { return }
         lastRenderDate = date
         guard let snapshot else { return }
         frameTicks += 1
         let elapsed = snapshot.playbackClock.elapsed(at: date)
-        let nextLine = snapshot.timeline?.line(at: elapsed)
-        if nextLine != line {
-            if hasRenderedLine, let handoff = onLineChangeWillApply,
-               handoff(nextLine, frozenImageLine()) {
-                return
+        // Reuse only the selected line of this immutable input. A replacement
+        // can change words or the successor even with the same track and count.
+        if snapshotChanged || selectedInterval?.contains(elapsed) != true {
+            #if VALORA_DEVELOPMENT
+            debugLineLookups += 1
+            #endif
+            let nextLine = snapshot.timeline?.line(at: elapsed)
+            if nextLine != line {
+                if hasRenderedLine, let handoff = onLineChangeWillApply,
+                   handoff(nextLine, frozenImageLine()) {
+                    selectedInterval = nil
+                    return
+                }
+                switchLine(to: nextLine, snapshot: snapshot)
+                hasRenderedLine = true
+            } else if snapshotChanged {
+                refreshLineEnd(snapshot)
             }
-            switchLine(to: nextLine, snapshot: snapshot)
-            hasRenderedLine = true
         }
         synchronizeDrawing(snapshot)
-        refreshLineEnd(snapshot)
         draw(at: elapsed)
         synchronizeClock()
     }
@@ -469,16 +523,30 @@ final class NativeLyricsRowView: NSView {
     }
 
     private func refreshLineEnd(_ snapshot: NativeLyricsRowSnapshot) {
-        guard let line else { lineEnd = 0; return }
-        let next = LyricsLineFrameCache.nextStart(in: snapshot.timeline?.lines ?? [],
-                                                  after: line.start)
-        lineEnd = next ?? max(line.start + 8,
-                              snapshot.duration > line.start ? snapshot.duration : line.start + 8)
+        selectedInterval = nil
+        guard let line else {
+            nextLineStart = nil
+            lineEnd = 0
+            return
+        }
+        nextLineStart = LyricsLineFrameCache.nextStart(in: snapshot.timeline?.lines ?? [],
+                                                       after: line.start)
+        if snapshot.timeline?.hasOrderedStarts == true {
+            // Last-line scrolling can end before playback. Selection lasts
+            // until a real successor, not until the visual fallback deadline.
+            selectedInterval = line.start..<(nextLineStart ?? .infinity)
+        }
+        lineEnd = nextLineStart ?? max(line.start + 8,
+                                       snapshot.duration > line.start ? snapshot.duration : line.start + 8)
     }
 
     private func draw(at elapsed: TimeInterval) {
         guard let snapshot, let line, let metrics else { return }
-        let current = metrics.currentWord(at: elapsed, line: line)
+        let current = metrics.currentWord(at: elapsed)
+        // Always draw the final 100% sample. Only the tail with no successor
+        // can retire its clock. A new anchor (including seek) re-evaluates it.
+        finishedFinalWord = nextLineStart == nil && current?.fraction == 1
+            && current?.index == line.words.count - 1
         let fill = LyricsLineLayout.fillWidth(
             prefixWidth: current.map { metrics.prefixes[safe: $0.index] ?? 0 } ?? 0,
             currentWordWidth: current.map { metrics.wordWidths[safe: $0.index] ?? 0 } ?? 0,
@@ -625,6 +693,13 @@ final class NativeLyricsRowView: NSView {
 
     private func buildCoreTextLayers(_ snapshot: NativeLyricsRowSnapshot) {
         let text = line?.text ?? ""
+        if preparedBackend == .swiftUI {
+            baseImageLayer.contents = nil
+            accentImageLayer.contents = nil
+            preparedBaseImage = nil
+            preparedAccentImage = nil
+            localPreparer?.close()
+        }
         baseLayer.isHidden = false
         accentLayer.isHidden = false
         baseImageLayer.isHidden = true
@@ -653,54 +728,33 @@ final class NativeLyricsRowView: NSView {
     }
 
     private func buildTextImages(_ snapshot: NativeLyricsRowSnapshot) {
-        let text = line?.text ?? ""
         let scale = injectedScale ?? window?.backingScaleFactor ?? 2
+        let preparer: NativeLyricsTextPreparer
         if let textPreparer {
-            // An invalidated owner must not turn a late apply into a visible
-            // failure/fallback or reopen the shared capture window.
+            // An invalidated desktop owner must not trigger fallback or open
+            // a local capture window during a late host update.
             guard textPreparer.isAvailable else { return }
-            textPreparer.debugFailImageRender = debugFailImageRender
-            guard let prepared = textPreparer.prepare(text: text,
-                                                      rowHeight: snapshot.rowHeight,
-                                                      accent: snapshot.accent,
-                                                      scale: scale) else {
-                failTextImages(snapshot, reason: "shared image capture failed")
-                return
-            }
-            installTextImages(base: prepared.0, accent: prepared.1, imageSize: prepared.2,
-                              scale: scale, snapshot: snapshot)
-            return
+            preparer = textPreparer
+        } else {
+            preparer = localPreparer ?? NativeLyricsTextPreparer()
+            localPreparer = preparer
         }
-        prepareTextHostWindow()
-        textHost.rootView = StaticLyricText(text: text, color: .gray)
-        rootViewUpdates += 1
-        textHost.frame = CGRect(x: 0, y: 0, width: 900, height: max(1, snapshot.rowHeight))
-        textHost.layoutSubtreeIfNeeded()
-        hostingLayouts += 1
-        let measured = textHost.fittingSize
-        let rowHeight = snapshot.rowHeight
-        let imageSize = CGSize(width: measured.width, height: rowHeight)
-        guard measured.width > 0, measured.height > 0 else {
-            failTextImages(snapshot, reason: "empty measure")
-            return
-        }
-        imageRenderCalls = 0
-        guard let baseImage = renderTextImage(StaticLyricText(text: text, color: .gray,
-                                                              rowHeight: rowHeight),
-                                              size: imageSize, scale: scale),
-              let accentImage = renderTextImage(StaticLyricText(text: text,
-                                                                color: Color(nsColor: snapshot.accent),
-                                                                rowHeight: rowHeight),
-                                                size: imageSize, scale: scale) else {
+        preparer.debugFailImageRender = debugFailImageRender
+        guard let images = preparer.prepare(text: line?.text ?? "", rowHeight: snapshot.rowHeight,
+                                            accent: snapshot.accent, scale: scale) else {
             failTextImages(snapshot, reason: "image capture failed")
             return
         }
-        installTextImages(base: baseImage, accent: accentImage, imageSize: imageSize,
+        installTextImages(base: images.0, accent: images.1, imageSize: images.2,
                           scale: scale, snapshot: snapshot)
     }
 
     private func installTextImages(base: CGImage, accent: CGImage, imageSize: CGSize,
                                    scale: CGFloat, snapshot: NativeLyricsRowSnapshot) {
+        if preparedBackend == .coreText {
+            baseLayer.string = nil
+            accentLayer.string = nil
+        }
         baseLayer.isHidden = true
         accentLayer.isHidden = true
         baseImageLayer.isHidden = false
@@ -753,56 +807,6 @@ final class NativeLyricsRowView: NSView {
         ])
     }
 
-    private func prepareTextHostWindow() {
-        guard textHostWindow == nil else { return }
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 40))
-        container.addSubview(textHost)
-        let window = NSWindow(contentRect: container.frame, styleMask: .borderless,
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
-        window.contentView = container
-        window.orderFrontRegardless()
-        textHostWindow = window
-        textHostContainer = container
-        captureWindowCreations += 1
-        Self.liveCaptureWindows += 1
-    }
-
-    private func releaseCaptureWindow() {
-        guard let window = textHostWindow else { return }
-        textHost.removeFromSuperview()
-        window.contentView = nil
-        window.close()
-        textHostWindow = nil
-        textHostContainer = nil
-        captureWindowCloses += 1
-        Self.liveCaptureWindows = max(0, Self.liveCaptureWindows - 1)
-    }
-
-    private func renderTextImage(_ view: StaticLyricText, size: CGSize,
-                                 scale: CGFloat) -> CGImage? {
-        imageRenderCalls += 1
-        if debugFailImageRender.contains(imageRenderCalls) { return nil }
-        prepareTextHostWindow()
-        textHost.rootView = view
-        rootViewUpdates += 1
-        textHost.frame = CGRect(origin: .zero, size: size)
-        textHost.layoutSubtreeIfNeeded()
-        hostingLayouts += 1
-        let w = Int(ceil(size.width * scale))
-        let h = Int(ceil(size.height * scale))
-        guard w > 0, h > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
-        rep.size = size
-        textHost.cacheDisplay(in: CGRect(origin: .zero, size: size), to: rep)
-        imageBuilds += 1
-        return rep.cgImage
-    }
-
     private func layoutLine(_ snapshot: NativeLyricsRowSnapshot, onlyIfNeeded: Bool = false) {
         let usesImages = snapshot.textBackend == .swiftUI
         let h = min(snapshot.rowHeight, max(textSize.height, 1))
@@ -839,14 +843,14 @@ final class NativeLyricsRowView: NSView {
 
     override func layout() {
         super.layout()
-        guard let snapshot else { return }
+        guard !retired, let snapshot else { return }
         layoutLine(snapshot, onlyIfNeeded: true)
         update(at: max(lastRenderDate, currentDisplayTime()))
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window?.backingScaleFactor != preparedScale else { return }
+        guard !retired, window?.backingScaleFactor != preparedScale else { return }
         if let snapshot {
             synchronizeDrawing(snapshot)
             layoutLine(snapshot, onlyIfNeeded: true)
@@ -990,9 +994,9 @@ final class NativeLyricsRowView: NSView {
     // MARK: - Clock
 
     private var needsContinuousFrames: Bool {
-        guard let snapshot, let line, let metrics else { return false }
+        guard !displaysAsleep, let snapshot, let line, let metrics else { return false }
         guard snapshot.playing, snapshot.rate > 0 else { return false }
-        if !line.words.isEmpty { return true }
+        if !line.words.isEmpty { return !finishedFinalWord }
         return metrics.totalWidth > snapshot.width
     }
 
@@ -1029,23 +1033,28 @@ final class NativeLyricsRowView: NSView {
     }
 
     private func computedBoundaryDeadlineUptime() -> TimeInterval? {
-        guard let snapshot, snapshot.playing, snapshot.rate > 0,
+        guard !displaysAsleep, let snapshot, snapshot.playing, snapshot.rate > 0,
               let timeline = snapshot.timeline else { return nil }
         let now = currentDisplayTime()
         let clock = snapshot.playbackClock
         let elapsedNow = clock.elapsed(at: now)
-        let boundary = line.map {
-            LyricsLineFrameCache.nextStart(in: timeline.lines, after: $0.start)
-        } ?? Self.nextStart(in: timeline.lines, atOrAfter: elapsedNow)
+        // The final line's scrolling fallback is not a real wake boundary.
+        let boundary = line == nil
+            ? Self.nextStart(in: timeline.lines, atOrAfter: elapsedNow)
+            : nextLineStart
         guard let boundary, let delay = clock.delay(until: boundary, from: now) else { return nil }
         return ProcessInfo.processInfo.systemUptime + delay
     }
 
-    private func shutDownClocks() {
+    private func cancelClockWork() {
         boundaryWake?.invalidate()
         boundaryWake = nil
         boundaryDeadlineUptime = nil
         unregisterFromFrameClock()
+    }
+
+    private func shutDownClocks() {
+        cancelClockWork()
         switchGeneration &+= 1
         outgoingLayer?.removeFromSuperlayer()
         outgoingLayer = nil
@@ -1061,7 +1070,7 @@ final class NativeLyricsRowView: NSView {
     private func boundaryFired() {
         boundaryWake = nil
         boundaryDeadlineUptime = nil
-        guard active, !stopped, snapshot != nil else { return }
+        guard active, !stopped, !displaysAsleep, snapshot != nil else { return }
         update(at: currentDisplayTime())
     }
 
@@ -1084,16 +1093,33 @@ final class NativeLyricsRowView: NSView {
         stopped = true
         stopCount += 1
         shutDownClocks()
-        baseImageLayer.contents = nil
-        accentImageLayer.contents = nil
-        baseImageLayer.isHidden = true
-        accentImageLayer.isHidden = true
-        imagePointSize = .zero
-        imagePixelSize = .zero
+        // AppKit can lay out a dismantled view again. Drop the input before
+        // releasing the capture host so that layout cannot rebuild old text.
+        if snapshot != nil {
+            snapshot = nil
+            clearTextVisuals()
+        }
+        line = nil
+        metrics = nil
+        lastLineKey = ""
+        nextLineStart = nil
+        selectedInterval = nil
+        lineEnd = 0
+        finishedFinalWord = false
+        hasRenderedLine = false
         preparedText = nil
         preparedKern = nil
+        preparedAccent = nil
         preparedBackend = nil
-        releaseCaptureWindow()
+        imageRenderFailed = false
+        retryImagesOnNextSync = false
+        #if VALORA_LYRICS_EXPERIMENT
+        lastAppliedInput = nil
+        #endif
+        // The representable rewires a reused child before the next apply.
+        // Only the desktop owner can close a borrowed preparer.
+        textPreparer = nil
+        localPreparer?.close()
         // `stop()` is also the explicit teardown used by isolated tests; a
         // later setActive/apply may legitimately prepare this view again.
         // Transition retirement remains irreversible until this teardown.
@@ -1102,10 +1128,7 @@ final class NativeLyricsRowView: NSView {
     }
 
     isolated deinit {
-        boundaryWake?.invalidate()
-        unregisterFromFrameClock()
-        textHostWindow?.contentView = nil
-        textHostWindow?.close()
+        cancelClockWork()
     }
 
     fileprivate func clockTick() {
@@ -1124,6 +1147,7 @@ final class NativeLyricsRowClock {
     private var timer: Timer?
     #if VALORA_DEVELOPMENT
     private(set) var debugRegistrationCount = 0
+    private(set) var debugDispatchSnapshots = 0
     func debugFire() { fire() }
     #endif
 
@@ -1162,7 +1186,16 @@ final class NativeLyricsRowClock {
     }
 
     private func fire() {
+        // With one row a strong local keeps exactly the original recipient
+        // alive, even if that tick replaces it. No temporary array is needed.
+        if entries.count == 1, let only = entries.values.first?.view {
+            only.clockTick()
+            return
+        }
         // A tick can retire a row and register its successor during dispatch.
+        #if VALORA_DEVELOPMENT
+        debugDispatchSnapshots += 1
+        #endif
         let views = entries.values.compactMap(\.view)
         if views.count != entries.count {
             entries = entries.filter { $0.value.view != nil }

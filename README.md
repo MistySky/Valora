@@ -1,7 +1,8 @@
 # Valora
 
-Swift 6 / macOS 27 migration of the archived Alcove experience, with a personal
-lyrics feature.
+This branch develops the Valora 3.0 architecture on Swift 6 and macOS 27.
+It builds on the Alcove experience with synchronized lyrics. The current
+[development goals](REQUIREMENTS.md) describe what is changing.
 
 - Minimum system: macOS 27.0
 - Swift language mode: 6 (`swift-tools-version: 6.4`)
@@ -44,13 +45,14 @@ and system monitor status items, and notch-only Codex and headphone readings. Do
 and are not coming back.
 
 Settings: General, Music, Lock Screen, Connectivity, Codex Usage, Calendar,
-System Monitor, About. See `AGENTS.md` for the current per-page contract.
+System Monitor, About. The [2.x feature notes](docs/history/AGENTS-2026-12-14-pre-3.0.md) document the previous behavior.
 
 ## Branding
 
-- App icon: the user-confirmed coloured icns.
-- Menu bar: `Resources/MenuBarIcon-User-v11`, system template, 20×13.64 pt
-  visible on a 22×18 pt canvas.
+- App icon: [小听 · 白橙](Resources/AppIcons/Listener/Valora-Listener-Ivory.icns),
+  bundled as `AppIcon.icns`. The original 2.x artwork stays in `Resources/AppIcons`.
+- Menu bar: [小听 · 微倾](Resources/MenuBarIcon-Listener/), a separate 22×18 pt
+  monochrome template with 1×, 2× and 3× PNGs. macOS supplies the tint.
 
 ## Build
 
@@ -101,9 +103,9 @@ read normal user preferences. `--lock-card-preview` is a valid isolated preview;
 
 ## Docs
 
-- `AGENTS.md` — current contract, boundaries, delivery rules
-- `REQUIREMENTS.md` — migration scope
-- `docs/CONTINUATION-PLAN.md` — current sequence and pending on-device checks
+- `AGENTS.md` — 3.0 development notes
+- `REQUIREMENTS.md` — architecture goals and interaction checks
+- `docs/CONTINUATION-PLAN.md` — historical migration sequence
 - `docs/reports/` — per-batch delivery reports
 - `docs/verification/` — independent acceptance decisions
 - `docs/history/` — archived long-form history

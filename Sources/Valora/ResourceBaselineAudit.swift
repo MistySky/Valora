@@ -5,10 +5,24 @@ import Foundation
 import QuartzCore
 import ReferenceCore
 
+/// Synthetic sources can feed raw fixtures synchronously. Only the production
+/// source owns a pipe reader and sends already prepared frames to the controller.
+@MainActor
+protocol SystemMediaProviding: MediaStreamProviding {
+    var onSnapshot: (@MainActor (SystemMediaSnapshot?) -> Void)? { get set }
+}
+
+extension SystemMediaProviding {
+    func setFrameHandler(_ handler: MediaFrameHandler?) {
+        guard let handler else { onSnapshot = nil; return }
+        var builder = MediaFrame.Builder()
+        onSnapshot = { handler(builder.frame(for: $0)) }
+    }
+}
+
 /// Silent fake media source for the resource baseline: it never reads the
 /// system Now Playing session, never sends a command and never performs
-/// network/audio work. It only lets `MediaController` run its real 0.25 s
-/// scheduling while the measurement toggles the music switch.
+/// network/audio work. An open silent stream needs no progress timer.
 @MainActor
 final class AuditSilentMediaSource: SystemMediaProviding {
     var onSnapshot: (@MainActor (SystemMediaSnapshot?) -> Void)?
@@ -280,10 +294,11 @@ enum ResourceBaselineAudit {
 
             // Silent fake source: the controller owns the real 0.25 s schedule,
             // but no player/session is read and no command is sent.
-            model.media = MediaController(model, system: AuditSilentMediaSource(), retryInterval: 1)
+            let media = MediaController(model, system: AuditSilentMediaSource(), retryInterval: 1)
+            model.media = media
             settings.nowPlayingEnabled = false
             model.previewMode = false
-            model.media.start()
+            media.start()
             await settle(0.4)
 
             let display = BaselineDisplayLink()
@@ -312,7 +327,7 @@ enum ResourceBaselineAudit {
             model.artist = "baseline-artist"
             model.album = "baseline-album"
             model.duration = 240
-            model.source = "预览"
+            model.playbackSource.name = "预览"
             model.artwork = artwork(0.55)
             await settle(1.5)
             check("compact lyrics are visible while playing", model.showsCompactLyrics)
@@ -509,10 +524,11 @@ enum ResourceBaselineAudit {
 
         let source = AuditTickingMediaSource()
         source.configure(baseElapsed: 0.5, playing: true, artworkPNG: Self.artworkPNG(0.55))
-        model.media = MediaController(model, system: source, retryInterval: 1)
+        let media = MediaController(model, system: source, retryInterval: 1)
+        model.media = media
         settings.nowPlayingEnabled = false
         model.previewMode = false
-        model.media.start()
+        media.start()
         await settle(0.4)
 
         let display = BaselineDisplayLink()

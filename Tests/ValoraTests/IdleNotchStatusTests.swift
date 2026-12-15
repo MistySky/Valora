@@ -64,16 +64,16 @@ final class IdleNotchStatusTests: XCTestCase {
         XCTAssertNil(model.expandedMonitorDevice)
         locked.send(true) // Lock-card presentation can be disabled independently.
         XCTAssertFalse(provider.isRunningForTest)
-        XCTAssertFalse(model.isSessionLocked)
+        XCTAssertFalse(model.lockScreen.isSessionLocked)
         model.notchSurfaceOnScreen = false
         locked.send(false)
         XCTAssertFalse(provider.isRunningForTest)
         model.notchSurfaceOnScreen = true
         XCTAssertEqual(provider.snapshot.week?.usedPercent, 51)
         XCTAssertEqual(provider.requestCount, 1)
-        model.isSessionLocked = true
+        model.lockScreen.isSessionLocked = true
         XCTAssertFalse(provider.isRunningForTest)
-        model.isSessionLocked = false
+        model.lockScreen.isSessionLocked = false
         asleep.send(true)
         XCTAssertFalse(provider.isRunningForTest)
         asleep.send(false)
@@ -121,7 +121,7 @@ final class IdleNotchStatusTests: XCTestCase {
         model.codexUsage = quota
         quota.start()
         defer { quota.stop() }
-        model.devices = [device]
+        model.connection.devices = [device]
         let host = NSHostingView(rootView: NotchView(model: model, settings: settings))
         host.frame = NSRect(x: 0, y: 0, width: 420, height: 200)
         let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -176,7 +176,7 @@ final class IdleNotchStatusTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(120))
         let ears = try XCTUnwrap(spans().ink)
         XCTAssertEqual(ears.lowerBound + ears.upperBound, outline.lowerBound + outline.upperBound, accuracy: 8)
-        model.devices = []
+        model.connection.devices = []
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertNil(try spans().ink)
         XCTAssertEqual(try spans().outline, outline)
@@ -221,7 +221,7 @@ final class IdleNotchStatusTests: XCTestCase {
         model.playing = false
         model.presenter.musicVisibilityChanged()
         XCTAssertTrue(model.eligibleForIdleStatus)
-        model.isSessionLocked = true
+        model.lockScreen.isSessionLocked = true
         XCTAssertFalse(model.eligibleForIdleStatus)
     }
 }

@@ -87,9 +87,11 @@ class PackageSafetyTests(TestCase):
         return path
 
     def seed_resources(self):
-        self.file("Resources/AppIcons/light/Velora-light.icns")
+        self.app_icon = self.file("Resources/AppIcons/Listener/Valora-Listener-Ivory.icns", b"listener-ivory")
+        self.menu_icons = []
         for scale in ("", "@2x", "@3x"):
-            self.file(f"Resources/MenuBarIcon-User-v11/MenuBarIcon{scale}.png")
+            self.menu_icons.append(self.file(f"Resources/MenuBarIcon-Listener/MenuBarIcon{scale}.png",
+                                             f"listener-tilt{scale}".encode()))
         self.file("Resources/AirPods/device.mp4")
         for name in ("lock", "unlock", "low-battery"):
             self.file(f"Resources/Sounds/{name}.caf")
@@ -196,8 +198,16 @@ class PackageSafetyTests(TestCase):
         self.assertFalse(self.output.exists())
         self.allocate.assert_not_called()
 
+    def test_missing_listener_does_not_fall_back_to_legacy_icon(self):
+        self.app_icon.unlink()
+        self.file("Resources/AppIcons/light/Velora-light.icns")
+        with self.assertRaisesRegex(SystemExit, "Missing app icon"):
+            self.build()
+        self.assertEqual(self.signed, [])
+        self.allocate.assert_not_called()
+
     def test_zero_length_menu_icon_fails_before_signing(self):
-        self.file("Resources/MenuBarIcon-User-v11/MenuBarIcon@2x.png", b"")
+        self.menu_icons[1].write_bytes(b"")
         with self.assertRaisesRegex(SystemExit, "empty package input"):
             self.build()
         self.assertEqual(self.signed, [])
@@ -281,6 +291,16 @@ class PackageSafetyTests(TestCase):
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         self.assertEqual(self.signed, ["MediaRemoteAdapter.framework", "Valora.app"])
         self.assertEqual(info["CFBundleVersion"], "1")
+        self.assertEqual(info["CFBundleIconFile"], "AppIcon")
+        icon = app / "Contents/Resources/AppIcon.icns"
+        self.assertEqual(icon.read_bytes(), self.app_icon.read_bytes())
+        self.assertEqual(manifest["icon_source"], str(self.app_icon))
+        self.assertEqual(manifest["icon_source_sha256"], sha256(icon.read_bytes()).hexdigest())
+        self.assertEqual(manifest["icon_resource_sha256"], manifest["icon_source_sha256"])
+        for source in self.menu_icons:
+            self.assertEqual((icon.parent / source.name).read_bytes(), source.read_bytes())
+        self.assertEqual(manifest["menubar_icon_source"], str(self.menu_icons[0]))
+        self.assertEqual(manifest["menubar_icon_resource_sha256"], sha256(self.menu_icons[0].read_bytes()).hexdigest())
         self.assertEqual(manifest["build"], info["CFBundleVersion"])
         self.assertEqual(manifest["version"], info["CFBundleShortVersionString"])
         self.assertEqual(manifest["lyrics_backend"], "native")

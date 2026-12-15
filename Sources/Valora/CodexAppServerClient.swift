@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Minimal read-only client for the locally installed Codex engine.
 ///
@@ -9,12 +10,10 @@ import Foundation
 /// model request and never consumes a reset credit. The allowlist is a constant
 /// in this type, so the restriction is visible and testable.
 ///
-/// Lifecycle: the child process is always reaped (SIGTERM, then SIGKILL after a
-/// short grace), stdout is drained through a non-blocking readability handler so
-/// an absolute deadline fires even when the engine prints nothing, stderr is
-/// drained and discarded, and task cancellation terminates the real child before
-/// the call returns `CancellationError`.
-final class CodexAppServerClient: @unchecked Sendable {
+/// A readability handler drains stdout independently of the deadline. Stderr
+/// goes to the null device. Cancellation requests termination of the direct
+/// child before returning, with a bounded grace period for asynchronous exit.
+final class CodexAppServerClient: Sendable {
     /// The complete set of methods this client may send.
     static let allowedMethods = ["initialize", "initialized", "account/rateLimits/read"]
 
@@ -69,18 +68,34 @@ final class CodexAppServerClient: @unchecked Sendable {
     }
 
     /// One process, one continuation, one terminal outcome.
-    private final class Run: @unchecked Sendable {
+    private final class Run: Sendable {
         private let executable: URL
         private let timeout: TimeInterval
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<CodexRateLimits, Error>?
-        private var finished = false
-        private var pendingError: Error?
-        private var process: Process?
-        private var stdoutHandle: FileHandle?
-        private var stderrHandle: FileHandle?
-        private var stdoutBuffer = Data()
-        private var deadline: DispatchWorkItem?
+        private let state = Mutex(State())
+
+        /// The continuation, streams and deadline change ownership together.
+        /// No callback may borrow a handle while finish owns its cleanup.
+        private struct State {
+            var continuation: CheckedContinuation<CodexRateLimits, Error>?
+            var finished = false
+            var pendingError: Error?
+            var process: Process?
+            var stdinHandle: FileHandle?
+            var stdoutHandle: FileHandle?
+            var stdoutBuffer = Data()
+            var deadline: DispatchWorkItem?
+
+            mutating func append(_ bytes: Data, complete: Bool) throws -> Data? {
+                guard !finished else { return nil }
+                guard bytes.count <= CodexAppServerClient.stdoutLimit - stdoutBuffer.count else {
+                    throw CodexUsageError.outputLimit
+                }
+                stdoutBuffer.append(bytes)
+                guard complete else { return nil }
+                defer { stdoutBuffer = Data() }
+                return stdoutBuffer
+            }
+        }
 
         init(executable: URL, timeout: TimeInterval) {
             self.executable = executable
@@ -89,58 +104,27 @@ final class CodexAppServerClient: @unchecked Sendable {
 
         func start(_ continuation: CheckedContinuation<CodexRateLimits, Error>,
                    makeProcess: () -> Process) {
-            lock.lock()
-            if finished {
-                // Cancelled before the engine existed: finish without spawning.
-                let error = pendingError ?? CancellationError()
-                lock.unlock()
-                continuation.resume(throwing: error)
+            let cancelled = state.withLock { state -> Error? in
+                guard !state.finished else { return state.pendingError ?? CancellationError() }
+                state.continuation = continuation
+                return nil
+            }
+            if let cancelled {
+                continuation.resume(throwing: cancelled)
                 return
             }
-            self.continuation = continuation
-            lock.unlock()
 
             Self.reapPreviousChildren()
             let process = makeProcess()
             process.executableURL = executable
             process.arguments = ["app-server"]
-            let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = stderr
 
-            // Cancellation may finish the read while the previous child exits.
-            // Publish the new child, both drains and the deadline together so a
-            // concurrent finish either prevents launch or owns all its cleanup.
-            lock.lock()
-            guard !finished else { lock.unlock(); return }
-            self.process = process
-            stdoutHandle = stdout.fileHandleForReading
-            stderrHandle = stderr.fileHandleForReading
             do {
-                try process.run()
+                guard try launch(process) else { return }
             } catch {
-                lock.unlock()
                 finish(.failure(CodexUsageError.missingEngine))
                 return
             }
-
-            // Non-blocking drains: the deadline no longer depends on output.
-            stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                self?.consume(handle.availableData)
-            }
-            stderr.fileHandleForReading.readabilityHandler = { handle in
-                // Drain and discard; engine diagnostics are not persisted or
-                // surfaced, and the buffer is dropped immediately.
-                _ = handle.availableData
-            }
-
-            let work = DispatchWorkItem { [weak self] in
-                self?.finish(.failure(CodexUsageError.timeout))
-            }
-            deadline = work
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
-            lock.unlock()
 
             // A child can close stdin after buffering a final reply. Only
             // stdout or the absolute deadline decides the result of the read.
@@ -149,92 +133,167 @@ final class CodexAppServerClient: @unchecked Sendable {
                 #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
                 #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#
             ]
-            DispatchQueue.global(qos: .utility).async { [weak self, weak stdin] in
-                guard let self, let stdin else { return }
-                guard self.isActive else { return }
-                let input = stdin.fileHandleForWriting
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.writeRequest(Data((payload.joined(separator: "\n") + "\n").utf8))
+            }
+        }
+
+        /// Cancellation during process preparation prevents launch. After
+        /// launch the same lock makes the child, pipes and deadline visible
+        /// in one step. A quick exit may still have a buffered final reply.
+        private func launch(_ process: Process) throws -> Bool {
+            try state.withLock { state in
+                guard !state.finished else { return false }
+                let stdin = Pipe(), stdout = Pipe()
+                process.standardInput = stdin
+                process.standardOutput = stdout
+                process.standardError = FileHandle.nullDevice
+                let previousHandler = process.terminationHandler
+                process.terminationHandler = { child in
+                    Self.unregisterChild(child)
+                    previousHandler?(child)
+                }
+                state.process = process
+                state.stdinHandle = stdin.fileHandleForWriting
+                state.stdoutHandle = stdout.fileHandleForReading
                 do {
-                    try input.write(contentsOf: Data((payload.joined(separator: "\n") + "\n").utf8))
+                    try process.run()
                 } catch {
+                    // Foundation closes the child ends on successful launch only.
+                    try? stdin.fileHandleForReading.close()
+                    try? stdout.fileHandleForWriting.close()
+                    throw error
+                }
+
+                stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                    self?.drain(handle)
+                }
+
+                let work = DispatchWorkItem { @Sendable [weak self] in
+                    self?.finish(.failure(CodexUsageError.timeout))
+                }
+                state.deadline = work
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
+                return true
+            }
+        }
+
+        private func writeRequest(_ request: Data) {
+            // The one fixed request fits in a fresh pipe. Serialize its write
+            // with finish taking ownership of the handle for closure.
+            state.withLock { state in
+                guard !state.finished, let input = state.stdinHandle else { return }
+                do {
+                    try input.write(contentsOf: request)
+                } catch {
+                    state.stdinHandle = nil
                     try? input.close()
                 }
             }
         }
 
-        private var isActive: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return !finished
+        private func drain(_ handle: FileHandle) {
+            // A live app-server keeps stdout open between lines. A fixed-length
+            // read can wait for more bytes even after a whole reply arrived.
+            // Own the handle during availableData so cancellation can finish
+            // immediately without closing it underneath a queued callback.
+            let claimed = state.withLock { state in
+                guard !state.finished, state.stdoutHandle === handle else { return false }
+                state.stdoutHandle = nil
+                return true
+            }
+            guard claimed else { return }
+            let chunk = handle.availableData
+            let returned = state.withLock { state in
+                guard !state.finished else { return false }
+                state.stdoutHandle = handle
+                return true
+            }
+            guard returned else {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            consume(chunk)
         }
 
         private func consume(_ data: Data) {
-            lock.lock()
-            guard !finished else { lock.unlock(); return }
-            stdoutBuffer.append(data)
-            if stdoutBuffer.count > CodexAppServerClient.stdoutLimit {
-                lock.unlock()
-                finish(.failure(CodexUsageError.outputLimit))
-                return
-            }
-            var complete: [Data] = []
-            while let newline = stdoutBuffer.firstIndex(of: 0x0A) {
-                complete.append(Data(stdoutBuffer[stdoutBuffer.startIndex..<newline]))
-                stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newline)
-            }
-            if data.isEmpty, !stdoutBuffer.isEmpty {
-                // Accept a complete last JSON object even if the process
-                // exited before writing its final newline.
-                complete.append(stdoutBuffer)
-                stdoutBuffer.removeAll()
-            }
-            lock.unlock()
-
-            for line in complete {
-                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                      (object["id"] as? NSNumber)?.intValue == 2 else { continue }
-                if object["error"] != nil {
-                    finish(.failure(CodexUsageError.protocolError("额度接口暂不兼容")))
-                    return
-                }
-                guard let result = object["result"] else {
-                    finish(.failure(CodexUsageError.protocolError("额度接口暂不兼容")))
-                    return
-                }
+            // Keep one incomplete line. Parse each completed line before
+            // taking the next, without a second array of copied responses.
+            var cursor = data.startIndex
+            repeat {
+                let newline = data[cursor...].firstIndex(of: 0x0A)
+                let end = newline ?? data.endIndex
+                let line: Data?
                 do {
-                    finish(.success(try CodexRateLimitsParser.parse(object: result)))
+                    line = try state.withLock {
+                        try $0.append(data[cursor..<end], complete: newline != nil || data.isEmpty)
+                    }
                 } catch {
-                    finish(.failure(CodexUsageError.protocolError("额度接口暂不兼容")))
+                    finish(.failure(error))
+                    return
                 }
-                return
-            }
-            if data.isEmpty { finish(.failure(CodexUsageError.processExited)) }
+                guard let line else { return }
+
+                // At EOF the last JSON object may have no trailing newline.
+                if !line.isEmpty,
+                   let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                   (object["id"] as? NSNumber)?.intValue == 2 {
+                    guard object["error"] == nil, let result = object["result"] else {
+                        finish(.failure(CodexUsageError.protocolError("额度接口暂不兼容")))
+                        return
+                    }
+                    do {
+                        finish(.success(try CodexRateLimitsParser.parse(object: result)))
+                    } catch {
+                        finish(.failure(CodexUsageError.protocolError("额度接口暂不兼容")))
+                    }
+                    return
+                }
+                guard let newline else {
+                    finish(.failure(CodexUsageError.processExited))
+                    return
+                }
+                cursor = data.index(after: newline)
+            } while cursor < data.endIndex
         }
 
-        // MARK: - Guaranteed child reaping
+        // MARK: - Direct child cleanup
         //
         // A cancelled read returns to the caller before the child is necessarily
         // gone (TERM is asynchronous and an engine may ignore it). The registry
-        // makes the *next* read kill that child before spawning its own, so the
-        // provider can never end up with two live engines.
+        // lets the next read force termination of that specific child and
+        // wait briefly for exit before launching its own process.
 
-        private static let childLock = NSLock()
-        /// Guarded by `childLock`; `nonisolated(unsafe)` is the narrow escape hatch
-        /// for this process registry, matching the lock discipline above.
-        nonisolated(unsafe) private static var registrations: [Process] = []
+        private static let registrations = Mutex<[ObjectIdentifier: Process]>([:])
 
-        private static func registerChild(_ process: Process) {
-            childLock.lock()
-            registrations.removeAll { !$0.isRunning }
-            registrations.append(process)
-            childLock.unlock()
+        private static func registerChild(_ process: Process) -> Bool {
+            registrations.withLock { children in
+                // The exit handler may have already run before finish.
+                guard process.isRunning else { return false }
+                children[ObjectIdentifier(process)] = process
+                return true
+            }
+        }
+
+        private static func unregisterChild(_ process: Process) {
+            registrations.withLock { children in
+                children[ObjectIdentifier(process)] = nil
+            }
+        }
+
+        private static func forceExitIfRegistered(_ process: Process) {
+            registrations.withLock { children in
+                guard children[ObjectIdentifier(process)] === process,
+                      process.isRunning, process.processIdentifier > 0 else { return }
+                kill(process.processIdentifier, SIGKILL)
+            }
         }
 
         private static func reapPreviousChildren() {
-            childLock.lock()
-            let live = registrations.filter { $0.isRunning }
-            registrations.removeAll { !$0.isRunning }
-            childLock.unlock()
+            let live = registrations.withLock { Array($0.values) }
             guard !live.isEmpty else { return }
-            for process in live { kill(process.processIdentifier, SIGKILL) }
+            for process in live { forceExitIfRegistered(process) }
             // Bounded wait so ownership is unambiguous before a new child starts.
             let deadline = Date().addingTimeInterval(0.25)
             while Date() < deadline, live.contains(where: { $0.isRunning }) {
@@ -249,52 +308,34 @@ final class CodexAppServerClient: @unchecked Sendable {
         }
 
         private func finish(_ result: Result<CodexRateLimits, Error>) {
-            lock.lock()
-            if finished {
-                lock.unlock()
-                return
+            let retired = state.withLock { state -> State? in
+                guard !state.finished else { return nil }
+                var terminal = State(finished: true)
+                if state.continuation == nil, case .failure(let error) = result {
+                    // Cancellation can win even before the caller registers.
+                    terminal.pendingError = error
+                }
+                swap(&terminal, &state)
+                return terminal
             }
-            finished = true
-            let continuation = self.continuation
-            self.continuation = nil
-            if continuation == nil, case .failure(let error) = result {
-                // Cancelled (or failed) before the caller registered its
-                // continuation: remember it so `start` can finish immediately
-                // instead of hanging forever.
-                pendingError = error
-            }
-            let work = deadline
-            deadline = nil
-            let process = self.process
-            self.process = nil
-            let out = stdoutHandle
-            let err = stderrHandle
-            stdoutHandle = nil
-            stderrHandle = nil
-            lock.unlock()
+            // Teardown can invoke external callbacks. It runs only after the
+            // caller has exclusively claimed the old state and left the lock.
+            guard let retired else { return }
+            retired.deadline?.cancel()
+            retired.stdoutHandle?.readabilityHandler = nil
+            try? retired.stdinHandle?.close()
+            try? retired.stdoutHandle?.close()
 
-            work?.cancel()
-            out?.readabilityHandler = nil
-            err?.readabilityHandler = nil
-            try? out?.close()
-            try? err?.close()
-
-            if let process, process.isRunning {
-                Self.registerChild(process)
+            if let process = retired.process, Self.registerChild(process) {
                 process.terminate()
                 // Bounded grace, then SIGKILL on a background queue. The caller
-                // is not blocked on the child exiting.
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
-                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                // is not blocked on exit and a completed child is not retained.
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak process] in
+                    if let process { Self.forceExitIfRegistered(process) }
                 }
             }
 
-            switch result {
-            case .success(let limits):
-                continuation?.resume(returning: limits)
-            case .failure(let error):
-                continuation?.resume(throwing: error)
-            }
+            retired.continuation?.resume(with: result)
         }
     }
 }

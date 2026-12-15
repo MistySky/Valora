@@ -104,7 +104,7 @@ final class DesktopIdleMediaPublishTests: XCTestCase {
             XCTAssertEqual(publishes, 0, "a paused tick must not invalidate views with an identical value")
             XCTAssertEqual(invalidations, 0, "no SwiftUI invalidation while the paused value is unchanged")
             XCTAssertEqual(model.elapsed, 12, accuracy: 0.001)
-            XCTAssertEqual(scheduler.liveCount, 1, "the tick itself must keep running")
+            XCTAssertEqual(scheduler.liveCount, 0, "stable pause keeps the stream and retires the clock")
             token.cancel()
             invalidated.cancel()
             controller.stop()
@@ -176,7 +176,7 @@ final class DesktopIdleMediaPublishTests: XCTestCase {
         withExtendedLifetime(model) {
             controller.start()
             system.push(snapshot(playing: false, elapsed: 0, identity: "next-track"))
-            XCTAssertEqual(model.mediaRevisionIdentity, "com.test.player\u{0}next-track")
+            XCTAssertEqual(model.playbackSource.revisionIdentity, "com.test.player\u{0}next-track")
             var publishes = 0
             let token = model.progress.$snapshot.dropFirst().sink { _ in publishes += 1 }
             scheduler.fire()
@@ -249,8 +249,8 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         var devicePublishes = 0
         var outputPublishes = 0
         var invalidations = 0
-        let devices = model.$devices.dropFirst().sink { _ in devicePublishes += 1 }
-        let output = model.$audioOutput.dropFirst().sink { _ in outputPublishes += 1 }
+        let devices = model.connection.$devices.dropFirst().sink { _ in devicePublishes += 1 }
+        let output = model.connection.$outputName.dropFirst().sink { _ in outputPublishes += 1 }
         let invalidated = model.objectWillChange.sink { _ in invalidations += 1 }
         controller.verificationApply(snapshot)
         controller.verificationApply(snapshot)
@@ -258,7 +258,7 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         XCTAssertEqual(devicePublishes, 0, "the 3s poll must not invalidate the device row with equal data")
         XCTAssertEqual(outputPublishes, 0)
         XCTAssertEqual(invalidations, 0, "no SwiftUI invalidation for an unchanged poll result")
-        XCTAssertEqual(model.devices.map(\.id), ["a"], "the displayed data is still the latest snapshot")
+        XCTAssertEqual(model.connection.devices.map(\.id), ["a"], "the displayed data is still the latest snapshot")
         devices.cancel()
         output.cancel()
         invalidated.cancel()
@@ -271,15 +271,15 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         controller.start(polling: false)
         defer { controller.stop() }
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a")], output: "out"))
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
 
         var devicePublishes = 0
-        let devices = model.$devices.dropFirst().sink { _ in devicePublishes += 1 }
+        let devices = model.connection.$devices.dropFirst().sink { _ in devicePublishes += 1 }
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a"), device("b")],
                                                             output: "out"))
         XCTAssertEqual(devicePublishes, 1)
-        XCTAssertEqual(model.devices.map(\.id), ["a", "b"])
-        XCTAssertEqual(model.connectionToast?.id, "b", "arrival detection is untouched")
+        XCTAssertEqual(model.connection.devices.map(\.id), ["a", "b"])
+        XCTAssertEqual(model.connection.toast?.id, "b", "arrival detection is untouched")
         devices.cancel()
     }
 
@@ -293,12 +293,12 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
 
         var devicePublishes = 0
         var outputPublishes = 0
-        let devices = model.$devices.dropFirst().sink { _ in devicePublishes += 1 }
-        let output = model.$audioOutput.dropFirst().sink { _ in outputPublishes += 1 }
+        let devices = model.connection.$devices.dropFirst().sink { _ in devicePublishes += 1 }
+        let output = model.connection.$outputName.dropFirst().sink { _ in outputPublishes += 1 }
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a")], output: "AirPods"))
         XCTAssertEqual(devicePublishes, 0)
         XCTAssertEqual(outputPublishes, 1)
-        XCTAssertEqual(model.audioOutput, "AirPods")
+        XCTAssertEqual(model.connection.outputName, "AirPods")
         devices.cancel()
         output.cancel()
     }
@@ -331,13 +331,13 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a")], output: "out"))
         let arrival = ConnectedAudioSnapshot(devices: [device("a"), device("b")], output: "out")
         controller.verificationApply(arrival)
-        let generation = model.connectionArrivalGeneration
-        let toast = model.connectionToast
+        let generation = model.connection.arrivalGeneration
+        let toast = model.connection.toast
         controller.verificationApply(arrival)
         controller.verificationApply(arrival)
-        XCTAssertEqual(model.connectionArrivalGeneration, generation,
+        XCTAssertEqual(model.connection.arrivalGeneration, generation,
                        "a duplicate poll neither replays nor extends the arrival")
-        XCTAssertEqual(model.connectionToast, toast)
+        XCTAssertEqual(model.connection.toast, toast)
     }
 
     func testDisconnectStillClearsAfterDuplicates() {
@@ -349,15 +349,15 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         let present = ConnectedAudioSnapshot(devices: [device("a"), device("b")], output: "out")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a")], output: "out"))
         controller.verificationApply(present)
-        XCTAssertEqual(model.connectionToast?.id, "b")
+        XCTAssertEqual(model.connection.toast?.id, "b")
         controller.verificationApply(present)
 
         var devicePublishes = 0
-        let devices = model.$devices.dropFirst().sink { _ in devicePublishes += 1 }
+        let devices = model.connection.$devices.dropFirst().sink { _ in devicePublishes += 1 }
         controller.verificationApply(ConnectedAudioSnapshot(devices: [], output: ""))
         XCTAssertEqual(devicePublishes, 1)
-        XCTAssertTrue(model.devices.isEmpty, "disconnect cleanup still empties the row")
-        XCTAssertNil(model.connectionToast, "the toast is still dismissed on disconnect")
+        XCTAssertTrue(model.connection.devices.isEmpty, "disconnect cleanup still empties the row")
+        XCTAssertNil(model.connection.toast, "the toast is still dismissed on disconnect")
         XCTAssertEqual(controller.verificationKnownIDs, [])
         devices.cancel()
     }
@@ -372,15 +372,15 @@ final class DesktopIdleConnectivityPublishTests: XCTestCase {
         var second = device("b", modelUID: "")
         second.isAirPods = false
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a"), second], output: "out"))
-        XCTAssertNil(model.connectionToast, "a generic early snapshot is not an arrival")
+        XCTAssertNil(model.connection.toast, "a generic early snapshot is not an arrival")
 
         var secondWithMetadata = second
         secondWithMetadata.modelUID = "2013 4c"
         secondWithMetadata.isAirPods = true
         controller.verificationApply(ConnectedAudioSnapshot(devices: [device("a"), secondWithMetadata],
                                                             output: "out"))
-        XCTAssertEqual(model.devices.first { $0.id == "b" }?.airPodsModel, .airPods3)
-        XCTAssertEqual(model.connectionToast?.movie, "airpods-3",
+        XCTAssertEqual(model.connection.devices.first { $0.id == "b" }?.airPodsModel, .airPods3)
+        XCTAssertEqual(model.connection.toast?.movie, "airpods-3",
                        "late metadata still lands on the current row")
     }
 }

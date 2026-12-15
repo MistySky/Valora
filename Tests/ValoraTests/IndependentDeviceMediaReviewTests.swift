@@ -59,7 +59,7 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         events.onConnect?("fixture")
         let device = AudioDevice(id:"fixture",name:"Fixture",left:70,right:75,single:nil,active:true,isAirPods:true,modelUID:"2013 4c")
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Fixture"))
-        XCTAssertEqual(model.connectionToast?.id,"fixture","an explicit post-start connection is not a pre-existing baseline device")
+        XCTAssertEqual(model.connection.toast?.id,"fixture","an explicit post-start connection is not a pre-existing baseline device")
     }
 
     func testReconnectWithLateModelKeepsArrivalUntilRecognized() throws {
@@ -74,13 +74,13 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         events.onConnect?("fixture")
         device.isAirPods = false; device.modelUID = ""
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Fixture"))
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         device.isAirPods = true; device.modelUID = "2013 4c"
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Fixture"))
-        XCTAssertEqual(model.connectionToast?.id,"fixture","early generic snapshot must not consume a real connection event")
-        let generation = model.connectionArrivalGeneration
+        XCTAssertEqual(model.connection.toast?.id,"fixture","early generic snapshot must not consume a real connection event")
+        let generation = model.connection.arrivalGeneration
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Fixture"))
-        XCTAssertEqual(model.connectionArrivalGeneration,generation)
+        XCTAssertEqual(model.connection.arrivalGeneration,generation)
     }
 
     func testActiveOutputRemovalAndReinsertionTriggersOnlyOnReinsert() throws {
@@ -92,19 +92,19 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         var device = AudioDevice(id:"fixture",name:"AirPods",left:70,right:75,single:nil,
                                  active:true,isAirPods:true,modelUID:"2013 4c")
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"AirPods"))
-        XCTAssertNil(model.connectionToast, "startup active AirPods are baseline")
+        XCTAssertNil(model.connection.toast, "startup active AirPods are baseline")
         device.active = false
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Built-in"))
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         device.active = true
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"AirPods"))
-        XCTAssertEqual(model.connectionToast?.id,"fixture","reinserting worn AirPods must trigger a new arrival")
-        let generation = model.connectionArrivalGeneration
+        XCTAssertEqual(model.connection.toast?.id,"fixture","reinserting worn AirPods must trigger a new arrival")
+        let generation = model.connection.arrivalGeneration
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"AirPods"))
-        XCTAssertEqual(model.connectionArrivalGeneration,generation,"same active route must not replay")
+        XCTAssertEqual(model.connection.arrivalGeneration,generation,"same active route must not replay")
         device.modelUID = ""; device.isAirPods = false
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"AirPods"))
-        XCTAssertEqual(model.connectionToast?.movie, "airpods-3",
+        XCTAssertEqual(model.connection.toast?.movie, "airpods-3",
                        "transient missing metadata must not change the current AirPods artwork")
     }
 
@@ -122,7 +122,7 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         now = 11
         device.isAirPods = true; device.modelUID = "2013 4c"
         controller.verificationApply(ConnectedAudioSnapshot(devices:[device],output:"Fixture"))
-        XCTAssertNil(model.connectionToast,"expired connection intent must not become a much later surprise arrival")
+        XCTAssertNil(model.connection.toast,"expired connection intent must not become a much later surprise arrival")
     }
 
     func testFailedOldToggleCannotOverwriteNewTrackSnapshot() {
@@ -131,23 +131,23 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         let source = ControlledMedia(); source.initial = snapshot("old",playing:true)
         let controller = MediaController(model,system:source)
         controller.start(); defer { controller.stop() }
-        controller.command(2)
+        controller.command(.playPause)
         source.onSnapshot?(snapshot("new",playing:false))
         source.completion?(false)
         XCTAssertEqual(model.title,"new")
         XCTAssertFalse(model.playing,"old failure must not restore the previous track's playing state")
-        XCTAssertNil(model.mediaError,"old failure must not contaminate a newly received authoritative track")
+        XCTAssertNil(model.playbackSource.error,"old failure must not contaminate a newly received authoritative track")
     }
     func testFailedToggleAfterStopCannotMutateModel() {
         let (model, defaults, suite) = model()
         defer { defaults.removePersistentDomain(forName:suite) }
         let source = ControlledMedia(); source.initial = snapshot("old",playing:true)
         let controller = MediaController(model,system:source)
-        controller.start(); controller.command(2); controller.stop()
-        let playing = model.playing; let error = model.mediaError
+        controller.start(); controller.command(.playPause); controller.stop()
+        let playing = model.playing; let error = model.playbackSource.error
         source.completion?(false)
         XCTAssertEqual(model.playing,playing,"stopped media session must reject command completions")
-        XCTAssertEqual(model.mediaError,error)
+        XCTAssertEqual(model.playbackSource.error,error)
     }
     func testConnectDuringReadSchedulesFreshReadWithoutWaitingForPoll() async throws {
         let (model, defaults, suite) = model()
@@ -157,8 +157,8 @@ final class IndependentDeviceMediaReviewTests: XCTestCase {
         let controller = ConnectivityController(model,source:source,sound:ReviewSilentSound())
         controller.start(polling:false); defer { controller.stop() }
         controller.refresh()
-        for _ in 0..<50 { if !model.devices.isEmpty { break }; try? await Task.sleep(for:.milliseconds(10)) }
-        XCTAssertEqual(model.devices.count,1)
+        for _ in 0..<50 { if !model.connection.devices.isEmpty { break }; try? await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(model.connection.devices.count,1)
         controller.refresh()
         for _ in 0..<50 { if await source.count >= 2 { break }; try? await Task.sleep(for:.milliseconds(10)) }
         let events = try XCTUnwrap(Mirror(reflecting:controller).children.first(where:{$0.label == "systemEvents"})?.value as? ConnectivitySystemEvents)

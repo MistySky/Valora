@@ -15,7 +15,8 @@ public struct SystemMediaSnapshot: Sendable {
     public private(set) var artwork: Data?
     // The adapter parses the payload on its reader queue. Compare encoded bytes
     // here independently of the rendered pixel identity used by the cover flip.
-    private let artworkDigest: SHA256.Digest?
+    package typealias ArtworkDigest = SHA256.Digest
+    package let artworkDigest: ArtworkDigest?
     public let prohibitsSkip: Bool
     public let contentItemIdentifier: String
     public let identity: String
@@ -55,10 +56,6 @@ public struct SystemMediaSnapshot: Sendable {
         var metadata = self
         metadata.artwork = nil
         return metadata
-    }
-
-    package func hasSameArtwork(as other: Self?) -> Bool {
-        artworkDigest == other?.artworkDigest
     }
 
     public func position(at epoch: Double) -> Double {

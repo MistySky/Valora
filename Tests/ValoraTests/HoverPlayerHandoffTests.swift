@@ -35,7 +35,7 @@ final class HoverPlayerHandoffTests: XCTestCase {
         model.lyrics = LyricsDisplayState(status: .ready, timeline: LyricTimeline(lines: [
             LyricLine(start: 0, text: "第一句")
         ]))
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 86, right: 82,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 86, right: 82,
                                      single: nil, active: true, isAirPods: true)]
         model.presenter.mediaStateChanged()
         let host = EdgeHostingView(rootView: NotchView(model: model, settings: model.settings))

@@ -1,12 +1,12 @@
 import SwiftUI
 
 struct OutputVolumeView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @State private var draggingUID: String?
     private var volume: Double { model.output.muted ? 0 : model.output.volume }
     var body: some View {
         HStack(spacing:10) {
-            Button { model.audio.toggleMute() } label: {
+            Button { model.toggleMute() } label: {
                 Image(systemName:model.output.volumeButtonSymbol).font(.system(size:12)).frame(width:24,height:24)
             }.buttonStyle(.plain).accessibilityLabel(model.output.effectivelyMuted ? "取消静音":"静音")
                 .disabled(!model.output.canMute && !model.output.canSetVolume)
@@ -20,7 +20,7 @@ struct OutputVolumeView: View {
                         model.beginPointerInteraction()
                         if draggingUID == nil { draggingUID = model.output.uid }
                         guard let uid=draggingUID,proxy.size.width>0 else { return }
-                        model.audio.setVolume(Double(value.location.x/proxy.size.width),expectedUID:uid)
+                        model.setVolume(Double(value.location.x/proxy.size.width),expectedUID:uid)
                     }.onEnded { _ in
                         draggingUID = nil
                         model.endPointerInteraction()
@@ -30,7 +30,7 @@ struct OutputVolumeView: View {
                 .accessibilityLabel("系统输出音量")
                 .accessibilityValue(model.output.canSetVolume ? "\(Int((volume * 100).rounded()))%":"此输出设备不支持系统音量调节")
                 .accessibilityAdjustableAction { direction in
-                    model.audio.setVolume(volume + (direction == .increment ? 0.05 : -0.05),expectedUID:model.output.uid)
+                    model.setVolume(volume + (direction == .increment ? 0.05 : -0.05),expectedUID:model.output.uid)
                 }.disabled(!model.output.canSetVolume)
             Image(systemName:"speaker.wave.2.fill").font(.system(size:12)).frame(width:24,height:24).accessibilityHidden(true)
         }.foregroundStyle(.gray)

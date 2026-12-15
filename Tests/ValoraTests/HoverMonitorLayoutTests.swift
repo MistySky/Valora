@@ -174,7 +174,7 @@ final class HoverMonitorLayoutTests: XCTestCase {
         model.title = "Fixture"
         model.playing = true
         model.presenter.mediaStateChanged()
-        model.devices = [device]
+        model.connection.devices = [device]
         let sample = quota
         let reading = CodexRateLimits(fiveHour: sample.fiveHour, week: sample.week,
                                       resetAvailableCount: sample.resetAvailableCount,

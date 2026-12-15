@@ -13,7 +13,7 @@ final class RealMusicTitleDoubleClickTests: XCTestCase {
         let model = AppModel(settings: settings)
         model.title = "Long enough title to receive hit"
         model.artist = "Artist"
-        model.mediaBundleIdentifier = "com.test.player"
+        model.playbackSource.bundleIdentifier = "com.test.player"
         var activations = 0
         model.openMediaSourceAction = { _ in activations += 1 }
         let view = MusicPlayerContent(model: model, settings: settings, width: 330,

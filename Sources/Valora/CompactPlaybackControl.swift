@@ -4,35 +4,59 @@ import QuartzCore
 import CoreImage
 import ReferenceCore
 
+/// Both parent views observe the source. A wave needs the actual image,
+/// not only a track ID: late covers and same-track replacements are valid.
+private struct WaveformInput {
+    let image: NSImage?
+    let color: NSColor
+    let playing: Bool
+    let identity: String
+
+    @MainActor init(model: AppModel, translucent: Bool = false, palette: LockCardPalette? = nil) {
+        self.image = translucent ? nil : model.artwork
+        self.color = translucent ? NSColor(palette?.waveform ?? Color.gray.opacity(0.65))
+            : (model.artworkColors.first ?? .gray.withAlphaComponent(0.8))
+        self.playing = model.playing
+        self.identity = model.playbackSource.revisionIdentity.isEmpty
+            ? model.playbackSource.bundleIdentifier + "\u{1f}" + model.title + "\u{1f}" + model.artist
+            : model.playbackSource.revisionIdentity
+    }
+}
+
 /// Compact-only evidence: 10020534c, 1002061c8, 1001fde28.
 /// Both modes share the native renderer; each uses its recovered dimensions.
 struct CompactPlaybackControl: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var settings: RevivalSettings
+    let model: AppModel
+    private let input: WaveformInput
+    private let side: CGFloat
+    private let enabled: Bool
     @State private var hovered = false
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
-    private var side: CGFloat {
-        model.notchGeometry.hasPhysicalNotch || model.settings.forceSimulatedNotch ? 20 : 17
+    init(model: AppModel, settings: RevivalSettings) {
+        self.model = model
+        self.input = WaveformInput(model: model)
+        self.side = model.notchGeometry.hasPhysicalNotch || settings.forceSimulatedNotch ? 20 : 17
+        self.enabled = model.previewMode || model.playbackSource.canControl
     }
     var body: some View {
         Button {
-            model.media.command(2)
+            model.send(.playPause)
         } label: {
             ZStack {
-                CompactWaveform(image:model.artwork, color:model.artworkColors.first ?? .gray.withAlphaComponent(0.8),
-                    playing:model.playing, reducedMotion:reducedMotion, identity:(model.mediaRevisionIdentity.isEmpty ? model.mediaBundleIdentifier + "\u{1f}" + model.title + "\u{1f}" + model.artist : model.mediaRevisionIdentity))
+                CompactWaveform(image:input.image, color:input.color,
+                    playing:input.playing, reducedMotion:reducedMotion, identity:input.identity)
                     .opacity(hovered ? 0 : 1)
-                Image(systemName:model.playing ? "pause.fill" : "play.fill")
+                Image(systemName:input.playing ? "pause.fill" : "play.fill")
                     .foregroundStyle(.white).opacity(hovered ? 1 : 0)
             }.frame(width:side,height:side)
                 .frame(maxWidth:.infinity,maxHeight:.infinity).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .onHover { hovered = $0 }
             .onDisappear { hovered = false }
-            .disabled(!model.previewMode && !model.mediaCanControl)
-            .accessibilityLabel(model.playing ? "暂停" : "播放")
+            .disabled(!enabled)
+            .accessibilityLabel(input.playing ? "暂停" : "播放")
             .accessibilityIdentifier("compact.playPause")
-            .help(model.playing ? "暂停播放" : "继续播放")
+            .help(input.playing ? "暂停播放" : "继续播放")
     }
 }
 
@@ -52,20 +76,20 @@ struct CompactWaveform: NSViewRepresentable {
 }
 
 struct PlayerWaveform:View {
-    @ObservedObject var model:AppModel
-    @ObservedObject var settings:RevivalSettings
+    private let input: WaveformInput
     let active:Bool
-    let translucent:Bool
-    /// Lock-card ink palette; only consulted when `translucent` is set.
-    var palette:LockCardPalette? = nil
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    init(model: AppModel, active: Bool, translucent: Bool, palette: LockCardPalette? = nil) {
+        self.input = WaveformInput(model: model, translucent: translucent, palette: palette)
+        self.active = active
+    }
+
     var body:some View {
-        CompactWaveform(image:translucent ? nil : model.artwork,
-            color:translucent ? (NSColor(palette?.waveform ?? Color.gray.opacity(0.65))) : (model.artworkColors.first ?? .gray.withAlphaComponent(0.8)),
-            playing:model.playing,reducedMotion:reducedMotion,
-            identity:(model.mediaRevisionIdentity.isEmpty ? model.mediaBundleIdentifier+"\u{1f}"+model.title+"\u{1f}"+model.artist : model.mediaRevisionIdentity),
+        CompactWaveform(image:input.image,color:input.color,
+            playing:input.playing,reducedMotion:reducedMotion,identity:input.identity,
             profile:.expanded,suspended:!active)
-            .accessibilityLabel(model.playing ? "正在播放" : "播放已暂停")
+            .accessibilityLabel(input.playing ? "正在播放" : "播放已暂停")
     }
 }
 

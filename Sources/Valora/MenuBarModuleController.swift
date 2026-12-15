@@ -1,6 +1,6 @@
 // Two independent Calmon menu-bar modules share one presentation popover:
 // system monitor (native CPU/MEM item) and calendar (date item). The
-// Outline-v7 application entry remains owned by AppDelegate.
+// application status item remains owned by AppDelegate.
 import AppKit
 import Observation
 import SwiftUI
@@ -18,20 +18,20 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
     /// Exactly one popover is used by both entries. It is re-anchored to the
     /// clicked status item; two panels can never coexist.
     private let sharedPopover = NSPopover()
+    private weak var closingHost: NSViewController?
     private let visibility = MenuBarPanelVisibility()
 
     private var started = false
     private var samplingEnabled = true
-    private var systemMonitorVisible = true
-    private var calendarVisible = true
+    private var systemMonitorVisible: Bool { visibility.monitorVisible }
+    private var calendarVisible: Bool { visibility.calendarVisible }
     private var monitorObservationActive = false
     private var calendarObservationActive = false
     private var monitorObservationEpoch: UInt64 = 0
     private var calendarObservationEpoch: UInt64 = 0
-    private var lastMonitorKey: String?
+    private var lastMonitorReading: SystemMonitor.MenuBarReading?
     private var lastCalendarText: String?
-    private var sleepObserver: NSObjectProtocol?
-    private var wakeObserver: NSObjectProtocol?
+    private var powerObservation: PowerObservation?
     private(set) var panelShowCount = 0
     private(set) var panelCloseCount = 0
     private(set) var calendarPopoverCloseCount = 0
@@ -71,8 +71,6 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         super.init()
         sharedPopover.behavior = calendarPopoverBehavior
         sharedPopover.delegate = self
-        visibility.monitorVisible = systemMonitorVisible
-        visibility.calendarVisible = calendarVisible
     }
 
     // MARK: - Lifecycle
@@ -86,7 +84,7 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         monitorObservationActive = false
         calendarObservationActive = false
         lastCalendarText = nil
-        lastMonitorKey = nil
+        lastMonitorReading = nil
         if calendarVisible, calendarItem == nil {
             calendarItem = makeStatusItem(autosaveName: "Valora.Calendar")
         }
@@ -102,33 +100,33 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         updateMonitorImage()
         if systemMonitorVisible { observeMonitor() }
         if calendarVisible { observeCalendar() }
-        installWakeObservers()
+        powerObservation = PowerObservation(center: NSWorkspace.shared.notificationCenter,
+            onSleep: { [weak self] in self?.handleSleep() },
+            onWake: { [weak self] in self?.handleWake() })
     }
 
     func stop() {
         guard started else { return }
         started = false
+        powerObservation = nil
         monitorObservationEpoch &+= 1
         calendarObservationEpoch &+= 1
         monitorObservationActive = false
         calendarObservationActive = false
         closeAllPopovers()
+        closingHost = nil
         sharedPopover.contentViewController = nil
         removeStatusItems()
         calendar.stop()
         monitor.stop()
-        if let sleepObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
-            self.sleepObserver = nil
-        }
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
-        }
+    }
+
+    isolated deinit {
+        sharedPopover.delegate = nil
+        stop()
     }
 
     func setSystemMonitorVisible(_ visible: Bool) {
-        systemMonitorVisible = visible
         visibility.monitorVisible = visible
         guard started else { return }
         if visible {
@@ -147,13 +145,12 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
             monitor.setPanelVisible(false)
             monitor.stop()
             removeStatusItem(&monitorItem)
-            lastMonitorKey = nil
+            lastMonitorReading = nil
             if sharedPopover.isShown, !calendarVisible { sharedPopover.performClose(nil) }
         }
     }
 
     func setCalendarVisible(_ visible: Bool) {
-        calendarVisible = visible
         visibility.calendarVisible = visible
         guard started else { return }
         if visible {
@@ -215,15 +212,33 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         item = nil
     }
 
-    private func installWakeObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        sleepObserver = center.addObserver(forName: NSWorkspace.willSleepNotification,
-                                           object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleSleep() }
+    /// The notification and the deferred delivery both belong to this
+    /// registration. Restarting the menu cannot revive a queued callback.
+    @MainActor
+    final class PowerObservation {
+        private let center: NotificationCenter
+        private let onSleep: () -> Void
+        private let onWake: () -> Void
+        private var observers: [NSObjectProtocol] = []
+
+        init(center: NotificationCenter, onSleep: @escaping () -> Void, onWake: @escaping () -> Void) {
+            self.center = center
+            self.onSleep = onSleep
+            self.onWake = onWake
+            observers = [
+                center.addObserver(forName: NSWorkspace.willSleepNotification,
+                                   object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.onSleep() }
+                },
+                center.addObserver(forName: NSWorkspace.didWakeNotification,
+                                   object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.onWake() }
+                }
+            ]
         }
-        wakeObserver = center.addObserver(forName: NSWorkspace.didWakeNotification,
-                                          object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleWake() }
+
+        isolated deinit {
+            for observer in observers { center.removeObserver(observer) }
         }
     }
 
@@ -294,8 +309,8 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
             break
         }
         lastOpenedModule = module
-        guard let item = sharedItem(for: module) else { return }
-        let screen = item.button?.window?.screen ?? NSScreen.main
+        guard let button = sharedItem(for: module)?.button else { return }
+        let screen = button.window?.screen ?? NSScreen.main
         let maxHeight = (screen?.visibleFrame.height ?? 800) * 0.8
         let host = NSHostingController(rootView: CalendarMonitorSharedView(
             monitor: monitor, calendar: calendar,
@@ -304,7 +319,6 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
             onClose: { [weak self] in self?.sharedPopover.performClose(nil) }))
         host.sizingOptions = [.preferredContentSize]
         sharedPopover.contentViewController = host
-        guard let button = item.button else { return }
         sharedPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         sharedPopover.contentViewController?.view.window?.makeKey()
         NSApp.activate(ignoringOtherApps: true)
@@ -324,8 +338,19 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         sharedPopover.performClose(nil)
     }
 
+    func popoverWillClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === sharedPopover else { return }
+        closingHost = sharedPopover.contentViewController
+    }
+
     func popoverDidClose(_ notification: Notification) {
         guard notification.object as? NSPopover === sharedPopover else { return }
+        // Keep the outgoing view through its close animation. Switching anchors
+        // may already have installed a different host in the shared popover.
+        let host = closingHost
+        closingHost = nil
+        guard let host, sharedPopover.contentViewController === host, !sharedPopover.isShown else { return }
+        sharedPopover.contentViewController = nil
         if lastOpenedModule == .systemMonitor {
             monitorPopoverCloseCount += 1
             lastMonitorPopoverCloseAt = Date()
@@ -408,11 +433,11 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
 
     private func updateMonitorImage() {
         guard let item = monitorItem, systemMonitorVisible else { return }
-        let cpu = UIStyle.percentString(monitor.snapshot.cpu.usage)
-        let mem = UIStyle.percentString(monitor.snapshot.memory?.usedPercent)
-        let key = "\(cpu)|\(mem)"
-        guard key != lastMonitorKey else { return }
-        lastMonitorKey = key
+        let reading = monitor.menuBarReading
+        guard reading != lastMonitorReading else { return }
+        lastMonitorReading = reading
+        let cpu = UIStyle.percentString(reading.cpu)
+        let mem = UIStyle.percentString(reading.memory)
         item.button?.image = Self.metricImage(cpu: cpu, mem: mem)
         item.button?.toolTip = "CPU \(cpu) · 内存 \(mem)"
         item.button?.setAccessibilityLabel("CPU \(cpu)，内存 \(mem)")
@@ -475,11 +500,7 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
         let epoch = monitorObservationEpoch
         monitorObservationActive = true
         withObservationTracking {
-            _ = monitor.snapshot.timestamp
-            _ = monitor.snapshot.cpu.usage
-            _ = monitor.snapshot.memory?.unusedCapacity
-            _ = monitor.snapshot.disk?.available
-            _ = monitor.snapshot.uptime
+            _ = monitor.menuBarReading
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.started, self.systemMonitorVisible,

@@ -1,5 +1,6 @@
 import SwiftUI
 import ReferenceCore
+import Combine
 
 // Settings pages requested for this candidate. Names/order follow
 // reference-ui/settings-ax.json (Alcove 1.7.9); the archived page inventory is
@@ -74,23 +75,26 @@ enum SettingsLayout {
 }
 
 
-/// UI preferences are persisted in the same archived dictionary. A visible
-/// option whose backend is not part of this slice is disabled in SettingsView
-/// and listed in the delivery report instead of pretending to work.
+/// Preserve the existing dictionary, including keys owned by other editors.
 @MainActor
 final class SettingsDraft: ObservableObject {
+    private static let storageKey = "referenceSettingsUI"
+    static let changed = Notification.Name("ValoraSettingsDraftChanged")
     static let lockGlassIntensityChanged = Notification.Name("ValoraLockGlassIntensityChanged")
+    static func storedValues(in defaults: UserDefaults) -> [String: Any] {
+        defaults.dictionary(forKey: storageKey) ?? [:]
+    }
     let defaults: UserDefaults
     @Published private var values: [String: Any]
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        values = defaults.dictionary(forKey: "referenceSettingsUI") ?? [:]
+        values = Self.storedValues(in: defaults)
     }
     func value<T>(_ key: String, _ fallback: T) -> T { values[key] as? T ?? fallback }
     var snapshot: [String: Any] { values }
     func binding<T>(_ key: String, _ fallback: T) -> Binding<T> {
         Binding(get: { self.value(key, fallback) }, set: {
-            self.store($0, forKey: key, notification: Notification.Name("ValoraSettingsDraftChanged"))
+            self.store($0, forKey: key, notification: Self.changed)
         })
     }
 
@@ -109,9 +113,43 @@ final class SettingsDraft: ObservableObject {
     }
 
     private func store<T>(_ value: T, forKey key: String, notification: Notification.Name) {
-        values[key] = value
-        defaults.set(values, forKey: "referenceSettingsUI")
-        NotificationCenter.default.post(name: notification, object: defaults)
+        // A stale draft must not roll back a newer choice on another page.
+        var latest = Self.storedValues(in: defaults)
+        if let previous = latest[key] as? NSObject, previous.isEqual(value) {
+            if !NSDictionary(dictionary: values).isEqual(to: latest) { values = latest }
+            return
+        }
+        latest[key] = value
+        values = latest
+        defaults.set(latest, forKey: Self.storageKey)
+        NotificationCenter.default.post(name: notification, object: defaults, userInfo: ["key": key])
+    }
+
+    enum MenuVisibility: String {
+        case monitor = "enableSystemMonitor"
+        case application = "showApplicationMenuBarIcon"
+    }
+
+    /// Revoke holiday access synchronously. Status items are still changed
+    /// on the next main-queue turn, after the settings control commits.
+    func observeMenuChanges(refreshHolidays: @escaping @MainActor () -> Void,
+                            updateVisibility: @escaping @MainActor (MenuVisibility) -> Void) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: Self.changed, object: defaults)
+            .compactMap { $0.userInfo?["key"] as? String }
+            .filter { $0 == "enableCalendar" || MenuVisibility(rawValue: $0) != nil }
+            .handleEvents(receiveOutput: { [weak self] key in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Another editor can commit the switch on this defaults
+                    // instance. Sync its value before evaluating any read gate.
+                    let current = Self.storedValues(in: self.defaults)
+                    if current[key] as? Bool != self.values[key] as? Bool { self.values = current }
+                    if key == "enableCalendar" { refreshHolidays() }
+                }
+            })
+            .compactMap(MenuVisibility.init(rawValue:))
+            .receive(on: DispatchQueue.main)
+            .sink { key in MainActor.assumeIsolated { updateVisibility(key) } }
     }
 }
 

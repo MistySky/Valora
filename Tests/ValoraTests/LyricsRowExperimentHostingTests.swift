@@ -35,8 +35,8 @@ final class LyricsRowExperimentHostTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = AppModel(settings: RevivalSettings(defaults: defaults))
-        model.mediaBundleIdentifier = "example.player"
-        model.mediaRevisionIdentity = "item-A"
+        model.playbackSource.bundleIdentifier = "example.player"
+        model.playbackSource.revisionIdentity = "item-A"
         model.title = "Song"
         model.artist = "Artist"
         model.album = "Album"
@@ -51,7 +51,7 @@ final class LyricsRowExperimentHostTests: XCTestCase {
         host.reportLine(lineA, outgoing: nil, generation: host.generation, identity: key)
         let generation = host.generation
         let child = host.presentationID
-        model.mediaRevisionIdentity = "item-B"
+        model.playbackSource.revisionIdentity = "item-B"
         model.playing = true
         model.duration = 175.2
         model.lyrics = LyricsDisplayState(status: .ready, timeline: LyricTimeline(lines: [lineA]),
@@ -67,7 +67,7 @@ final class LyricsRowExperimentHostTests: XCTestCase {
         XCTAssertNotEqual(host.generation, generation)
         XCTAssertNil(host.displayedLine)
         let newTrackKey = host.identity
-        model.mediaBundleIdentifier = "example.other"
+        model.playbackSource.bundleIdentifier = "example.other"
         XCTAssertNotEqual(model.lyricsPresentationIdentity, newTrackKey)
         let newSourceKey = model.lyricsPresentationIdentity
         model.duration = 185
@@ -334,7 +334,7 @@ final class LyricsRowExperimentHostingTests: XCTestCase {
         // A new track is a new identity and may use the experiment again.
         LyricsRowExperimentDebug.failHostRender = false
         model.title = "另一首"
-        model.mediaRevisionIdentity = "another-track"
+        model.playbackSource.revisionIdentity = "another-track"
         RunLoop.main.run(until: Date().addingTimeInterval(0.35))
         XCTAssertFalse(host.failed, "a new identity must not inherit the old failure")
         XCTAssertTrue(hostsNativeRow(view), "the new identity retries the experiment")
@@ -1181,7 +1181,7 @@ final class LyricsRowExperimentHostingTests: XCTestCase {
                      LyricLine(start: 81.884, text: "当前句")]
         let (model, suite) = model(elapsed: 82.05, lines: lines)
         defer { UserDefaults().removePersistentDomain(forName: suite) }
-        model.mediaRevisionIdentity = "item A"
+        model.playbackSource.revisionIdentity = "item A"
         let host = LyricsRowExperimentHost()
         let (view, window) = makeHostedExperiment(model: model, host: host, rowHeight: 32,
             showsNote: true, inset: 18, width: width, transitionStrategy: .build26SwiftUI)
@@ -1191,7 +1191,7 @@ final class LyricsRowExperimentHostingTests: XCTestCase {
         let generation = host.generation
         let applied = row.applyCount
 
-        model.mediaRevisionIdentity = "item B"
+        model.playbackSource.revisionIdentity = "item B"
         model.setElapsed(81.06, sampledAt: Date(),
                          lyrics: PlaybackProgress.LyricsAnchor(elapsed: 82.06, correctionHold: nil))
         waitUntil { row.applyCount > applied }

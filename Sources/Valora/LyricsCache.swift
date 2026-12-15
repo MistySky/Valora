@@ -23,6 +23,9 @@ actor LyricsCache {
     private var memory: [String: Entry] = [:]
     private var order: [String] = []
     private var memoryBytes = 0
+    private var pressure: (any DispatchSourceMemoryPressure)?
+
+    isolated deinit { pressure?.cancel() }
 
     init(directory: URL? = nil,
          memoryEntryLimit: Int = 50,
@@ -83,6 +86,16 @@ actor LyricsCache {
 
     func memoryStats() -> (count: Int, bytes: Int) { (memory.count, memoryBytes) }
 
+    /// The displayed timeline belongs to AppModel. Evicting reusable records
+    /// here never changes the visible lyric or its playback clock.
+    func discardMemory() {
+        memory.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        memoryBytes = 0
+        pressure?.cancel()
+        pressure = nil
+    }
+
     func diskStats() -> (count: Int, bytes: Int) {
         let files = diskFiles()
         return (files.count, files.reduce(0) { $0 + $1.bytes })
@@ -107,6 +120,15 @@ actor LyricsCache {
             guard let oldest = order.first else { break }
             order.removeFirst()
             if let entry = memory.removeValue(forKey: oldest) { memoryBytes -= entry.bytes }
+        }
+        if pressure == nil {
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical],
+                                                                 queue: .global(qos: .utility))
+            source.setEventHandler { [weak self] in
+                Task { await self?.discardMemory() }
+            }
+            pressure = source
+            source.activate()
         }
     }
 

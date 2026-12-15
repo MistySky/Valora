@@ -78,7 +78,8 @@ NSDictionary *ARAudioOutputSnapshot(void) {
         CFStringRef name=NULL; AudioValueTranslation translation={&source,sizeof(source),&name,sizeof(name)};
         if(audioGet(device,kAudioDevicePropertyDataSourceNameForIDCFString,0,&translation,sizeof(translation)) && name)port=CFBridgingRelease(name);
     }
-    return @{@"uid":audioString(device,kAudioDevicePropertyDeviceUID), @"name":audioString(device,kAudioObjectPropertyName),
+    return @{@"deviceID":@(device), @"channels":channels,
+             @"uid":audioString(device,kAudioDevicePropertyDeviceUID), @"name":audioString(device,kAudioObjectPropertyName),
              @"modelUID":audioString(device,kAudioDevicePropertyModelUID), @"kind":kind, @"port":port,
              @"volume":@(volume), @"muted":@(muted!=0), @"canMute":@(canMute), @"canSetVolume":@(channels.count>0)};
 }
@@ -154,10 +155,10 @@ static NSArray<NSDictionary *> *audioDeviceModels(void) {
     return audioModels;
 }
 NSArray<NSDictionary *> *ARConnectedAudioDevices(void) {
-    AudioDeviceID output = outputDevice();
-    NSString *uid = normalAddress(audioString(output, kAudioDevicePropertyDeviceUID));
-    NSString *modelUID = audioString(output, kAudioDevicePropertyModelUID);
-    NSString *outputName = audioString(output, kAudioObjectPropertyName);
+    // Resolve the current output only when a connected device can match it.
+    // Keep these values local to this scan so a route change is never cached.
+    AudioDeviceID output = 0;
+    NSString *uid = nil, *modelUID = nil, *outputName = nil;
     NSMutableArray *result = [NSMutableArray array];
     NSArray<NSDictionary *> *audioModels = nil;
     for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) {
@@ -165,19 +166,27 @@ NSArray<NSDictionary *> *ARConnectedAudioDevices(void) {
         int left = connectivityScalar(device, @"batteryPercentLeft");
         int right = connectivityScalar(device, @"batteryPercentRight");
         int single = connectivityScalar(device, @"batteryPercentSingle");
-        int caseBattery = connectivityScalar(device, @"batteryPercentCase");
-        int productID = connectivityUShort(device, @"pnpProductID");
-        if (productID < 0) productID = connectivityUShort(device, @"PnPProductID");
-        int vendorID = connectivityUShort(device, @"pnpVendorID");
-        if (vendorID < 0) vendorID = connectivityUShort(device, @"PnPVendorID");
         NSString *name = device.name ?: @"Bluetooth device";
         NSString *address = device.addressString ?: @"";
         NSString *normalizedAddress = normalAddress(address);
+        if (address.length && !uid) {
+            output = outputDevice();
+            uid = normalAddress(audioString(output, kAudioDevicePropertyDeviceUID));
+        }
         BOOL active = address.length && [uid containsString:normalizedAddress];
         BOOL namedAirPods = [name.lowercaseString containsString:@"airpods"];
         BOOL hasBattery = (left >= 0 && left <= 100) || (right >= 0 && right <= 100)
             || (single >= 0 && single <= 100);
         if (!namedAirPods && !active && !hasBattery) continue;
+        if (active && !modelUID) {
+            modelUID = audioString(output, kAudioDevicePropertyModelUID);
+            outputName = audioString(output, kAudioObjectPropertyName);
+        }
+        int caseBattery = connectivityScalar(device, @"batteryPercentCase");
+        int productID = connectivityUShort(device, @"pnpProductID");
+        if (productID < 0) productID = connectivityUShort(device, @"PnPProductID");
+        int vendorID = connectivityUShort(device, @"pnpVendorID");
+        if (vendorID < 0) vendorID = connectivityUShort(device, @"PnPVendorID");
         NSString *deviceModel = active ? modelUID : @"";
         if (!deviceModel.length && address.length) {
             if (!audioModels) audioModels = audioDeviceModels();

@@ -82,7 +82,7 @@ final class IndependentInteractionTests: XCTestCase {
         model.title = "Second"
         await settle()
         XCTAssertEqual(model.currentLyricLine?.text, "Second 歌词")
-        XCTAssertNotNil(model.connectionToast)
+        XCTAssertNotNil(model.connection.toast)
         XCTAssertFalse(model.showsCompactLyrics)
         coordinator.expand()
         model.showsOutputVolume = true
@@ -92,7 +92,7 @@ final class IndependentInteractionTests: XCTestCase {
         XCTAssertTrue(model.showsOutputVolume)
         settings.bluetoothEnabled = false
         await settle()
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         XCTAssertTrue(model.expanded, "device off must not collapse the music controls")
         XCTAssertTrue(model.showsOutputVolume, "device off must not reset the volume presentation")
         XCTAssertEqual(model.currentLyricLine?.text, "Second 歌词")
@@ -112,19 +112,19 @@ final class IndependentInteractionTests: XCTestCase {
         await settle()
         XCTAssertEqual(coordinator.verificationActiveScreenID, "b")
         XCTAssertEqual(coordinator.verificationSecondaryPanels.count, 1)
-        XCTAssertNotNil(model.connectionToast)
+        XCTAssertNotNil(model.connection.toast)
         coordinator.verificationActivateScreen("a")
         await settle()
         XCTAssertFalse(model.expanded)
-        XCTAssertNotNil(model.connectionToast, "changing interaction owner must not discard the prompt")
+        XCTAssertNotNil(model.connection.toast, "changing interaction owner must not discard the prompt")
         settings.nowPlayingEnabled = false
         await settle()
         XCTAssertFalse(model.showsCompactLyrics)
         XCTAssertFalse(model.showsLyricsInExpanded)
-        XCTAssertNotNil(model.connectionToast, "music switch must not disable the independent device module")
+        XCTAssertNotNil(model.connection.toast, "music switch must not disable the independent device module")
         settings.bluetoothEnabled = false
         await settle()
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         XCTAssertFalse(model.hasActiveNotification)
         XCTAssertFalse(model.showsCompactLyrics)
         settings.nowPlayingEnabled = true
@@ -137,12 +137,12 @@ final class IndependentInteractionTests: XCTestCase {
         await settle()
         devices.verificationApply(snapshot([device("existing")]))
         devices.verificationApply(snapshot([device("existing", battery: 20)]))
-        XCTAssertTrue(model.connectionLowBattery)
+        XCTAssertTrue(model.connection.lowBattery)
         XCTAssertEqual(sound.plays, 1)
         model.playing = false
         model.presenter.mediaStateChanged()
         try? await Task.sleep(nanoseconds: 5_400_000_000)
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         XCTAssertFalse(model.mediaIdle.visible)
         XCTAssertFalse(model.showsCompactLyrics, "toast expiry must not revive music after the pause idle deadline")
         XCTAssertFalse(model.showsLyricsInExpanded)

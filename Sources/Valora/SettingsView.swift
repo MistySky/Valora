@@ -5,7 +5,6 @@ import ReferenceCore
 /// Layout baseline: reference-ui/*.png at 2×; control order from settings-ax.json.
 /// This candidate keeps the user-approved native settings surface: flat pages.
 struct SettingsView: View {
-    @ObservedObject var model: AppModel
     @ObservedObject var settings: RevivalSettings
     @ObservedObject var navigation: SettingsNavigation
     @ObservedObject var draft: SettingsDraft
@@ -16,9 +15,8 @@ struct SettingsView: View {
     @State private var displays = LockDisplayPolicy.availableDisplays()
     private var page: SettingsPage { navigation.page }
 
-    init(model: AppModel, settings: RevivalSettings, navigation: SettingsNavigation,
-         draft: SettingsDraft, permissions: AppPermissions = AppPermissions()) {
-        self.model = model
+    init(settings: RevivalSettings, navigation: SettingsNavigation,
+         draft: SettingsDraft, permissions: AppPermissions) {
         self.settings = settings
         self.navigation = navigation
         self.draft = draft

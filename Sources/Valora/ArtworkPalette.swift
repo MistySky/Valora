@@ -4,6 +4,17 @@ import CryptoKit
 /// Bounded local palette extraction. The original's dominant-color selection
 /// algorithm is not yet reproduced; its progress style and white-filter rule are.
 enum ArtworkPalette {
+    fileprivate typealias RGB = (r: Double, g: Double, b: Double)
+
+    struct Samples: Sendable {
+        let identity: String
+        fileprivate let selected: [RGB]
+
+        var colors: [NSColor] {
+            selected.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: 1) }
+        }
+    }
+
     /// Identity is the complete bounded prepared bitmap (at most 256px on
     /// its longest side), not the 32x32 palette and not the original encoded
     /// bytes. Re-encoding the same rendered cover keeps the same ID; fine
@@ -16,6 +27,11 @@ enum ArtworkPalette {
         guard let cg = image.cgImage(forProposedRect: &bounds, context: nil, hints: nil) else {
             return ("", [])
         }
+        let result = samples(cg)
+        return (result.identity, result.colors)
+    }
+
+    static func samples(_ cg: CGImage) -> Samples {
         let identity = pixelIdentity(cg)
         let size = 32
         var pixels = [UInt8](repeating: 0, count: size * size * 4)
@@ -28,7 +44,7 @@ enum ArtworkPalette {
             context.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
             return true
         }
-        guard rendered else { return (identity, []) }
+        guard rendered else { return Samples(identity: identity, selected: []) }
         var buckets: [Int: (count: Int, r: Double, g: Double, b: Double)] = [:]
         for index in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = Double(pixels[index+3]) / 255
@@ -43,18 +59,17 @@ enum ArtworkPalette {
         let sorted = buckets.sorted {
             $0.value.count == $1.value.count ? $0.key < $1.key : $0.value.count > $1.value.count
         }
-        var selected: [NSColor] = []
+        var selected: [RGB] = []
         for (_, bucket) in sorted {
             let n = Double(bucket.count)
             let r = bucket.r / n, g = bucket.g / n, b = bucket.b / n
             if selected.contains(where: {
-                pow($0.redComponent - r, 2) + pow($0.greenComponent - g, 2)
-                    + pow($0.blueComponent - b, 2) < 0.08
+                pow($0.r - r, 2) + pow($0.g - g, 2) + pow($0.b - b, 2) < 0.08
             }) { continue }
-            selected.append(NSColor(srgbRed: r, green: g, blue: b, alpha: 1))
+            selected.append((r, g, b))
             if selected.count == 4 { break }
         }
-        return (identity, selected)
+        return Samples(identity: identity, selected: selected)
     }
 
     private static func pixelIdentity(_ cg: CGImage) -> String {
@@ -87,7 +102,23 @@ enum ArtworkPalette {
         withUnsafeBytes(of: UInt32(width).littleEndian) { hasher.update(bufferPointer: $0) }
         withUnsafeBytes(of: UInt32(height).littleEndian) { hasher.update(bufferPointer: $0) }
         pixels.withUnsafeBytes { hasher.update(bufferPointer: $0) }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return hexadecimalIdentity(hasher.finalize())
+    }
+
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+
+    /// Encode the same fixed-width identity without invoking Foundation's
+    /// formatter and allocating an intermediate string for each digest byte.
+    static func hexadecimalIdentity(_ digest: SHA256.Digest) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(SHA256.Digest.byteCount * 2)
+        digest.withUnsafeBytes { raw in
+            for byte in raw {
+                bytes.append(hexDigits[Int(byte >> 4)])
+                bytes.append(hexDigits[Int(byte & 0x0f)])
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func luminance(_ color: NSColor) -> Double {

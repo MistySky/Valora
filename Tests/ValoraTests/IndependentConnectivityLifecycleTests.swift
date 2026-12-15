@@ -52,7 +52,7 @@ final class IndependentConnectivityLifecycleTests: XCTestCase {
         for _ in 0..<30 { await Task.yield() }
         let calls = await source.calls
         XCTAssertEqual(calls, 0)
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         controller.stop()
     }
 

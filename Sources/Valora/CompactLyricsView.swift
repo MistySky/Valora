@@ -7,7 +7,8 @@ import ReferenceCore
 /// the 0.25s global media sample never selects a different line than the
 /// continuously interpolated word state.
 struct CompactLyricsView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @ObservedObject private var updates: PlaybackViewUpdates
     let width: CGFloat
     /// Embedded compact lyrics share the top strip rather than a 32pt peek.
     var rowHeight: CGFloat = 32
@@ -19,20 +20,25 @@ struct CompactLyricsView: View {
     /// QA-only role tag; production views use the default active role.
     var auditRole: String = "active"
     @ObservedObject private var playback: PlaybackProgress
+    @ObservedObject private var displayPower: LyricsDisplayPower
+    private let active: Bool?
     @State private var metricsCache = LyricMetricsCache()
     @State private var frameCache = LyricsLineFrameCache()
 
     init(model: AppModel, width: CGFloat, rowHeight: CGFloat = 32,
          showsNote: Bool = true, horizontalInset: CGFloat = 18,
          centersNoteWhenEmpty: Bool = false, auditRole: String = "active",
-         playback: PlaybackProgress? = nil) {
+         active: Bool? = nil, playback: PlaybackProgress? = nil) {
         self.model = model
+        self.updates = model.lyricsUpdates
         self.width = width
         self.rowHeight = rowHeight
         self.showsNote = showsNote
         self.horizontalInset = horizontalInset
         self.centersNoteWhenEmpty = centersNoteWhenEmpty
         self.auditRole = auditRole
+        self.active = active
+        self.displayPower = model.lyricsDisplayPower
         self._playback = ObservedObject(wrappedValue: playback ?? model.progress)
     }
 
@@ -51,9 +57,7 @@ struct CompactLyricsView: View {
                                      identity: model.lyrics.identity,
                                      timeline: model.lyrics.timeline,
                                      width: availableWidth, metricsCache: metricsCache)
-        let current = line.flatMap { line in
-            frame.metrics?.currentWord(at: elapsed, line: line)
-        }
+        let current = frame.metrics?.currentWord(at: elapsed)
         #if VALORA_DEVELOPMENT
         // Development-only frame probe; the release view has no audit hook.
         LyricsFrameProbe.record(role: auditRole, elapsed: elapsed,
@@ -88,9 +92,16 @@ struct CompactLyricsView: View {
             .foregroundStyle(Color(nsColor: model.lyricsAccentColor))
     }
 
+    var timelinePaused: Bool {
+        // A prelude has no current line, but still needs the first frame at
+        // the start of the song's first timed line.
+        displayPower.asleep || !(active ?? model.notchSurfaceOnScreen)
+            || !model.playing || !(model.playbackRate > 0)
+            || model.lyrics.timeline?.lines.isEmpty != false
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: !model.playing || !(model.playbackRate > 0))) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: timelinePaused)) { context in
             let elapsed = model.lyricsElapsed(at: context.date)
             let line = model.lyrics.timeline?.line(at: elapsed)
             lineView(line, elapsed: elapsed)
@@ -102,30 +113,49 @@ struct LyricsLineMetrics: Equatable {
     let wordWidths: [CGFloat]
     let prefixes: [CGFloat]
     let totalWidth: CGFloat
+    fileprivate let line: LyricLine
+    private let ordered: Bool
 
     init(line: LyricLine) {
         var widths: [CGFloat] = []
         var prefixes: [CGFloat] = []
+        widths.reserveCapacity(line.words.count)
+        prefixes.reserveCapacity(line.words.count)
         var prefix: CGFloat = 0
+        var previousStart = -TimeInterval.infinity
+        var ordered = true
         for word in line.words {
+            if !word.start.isFinite || word.start < previousStart { ordered = false }
+            previousStart = word.start
             prefixes.append(prefix)
             let width = MarqueeLabel.measure(word.text, size: 12, weight: .semibold).width
             widths.append(width)
             prefix += width
         }
+        self.line = line
+        self.ordered = ordered
         wordWidths = widths
         self.prefixes = prefixes
         totalWidth = MarqueeLabel.measure(line.text, size: 12, weight: .semibold).width
     }
 
-    func currentWord(at time: TimeInterval, line: LyricLine) -> (index: Int, fraction: Double)? {
+    func currentWord(at time: TimeInterval) -> (index: Int, fraction: Double)? {
         guard !line.words.isEmpty, time.isFinite, time >= line.start else { return nil }
-        var index: Int?
-        for (offset, word) in line.words.enumerated() {
-            guard word.start <= time else { break }
-            index = offset
+        var low = 0
+        var high = line.words.count
+        // The line and its measured widths are immutable. Use the ordering
+        // validated at measurement without comparing arrays on each frame.
+        if ordered {
+            while low < high {
+                let mid = low + (high - low) / 2
+                if line.words[mid].start <= time { low = mid + 1 } else { high = mid }
+            }
+        } else {
+            // Malformed QRC words retain the original prefix rule.
+            while low < high, line.words[low].start <= time { low += 1 }
         }
-        guard let index, index < line.words.count else { return nil }
+        guard low > 0 else { return nil }
+        let index = low - 1
         let word = line.words[index]
         let fraction = word.duration > 0
             ? min(1, max(0, (time - word.start) / word.duration)) : 0
@@ -135,28 +165,22 @@ struct LyricsLineMetrics: Equatable {
 
 /// Metrics are computed once per line identity and reused for every 30Hz frame.
 final class LyricMetricsCache {
-    private var entries: [String: LyricsLineMetrics] = [:]
-    private var order: [String] = []
+    private struct Entry {
+        let identity: LyricsTrackIdentity?
+        let metrics: LyricsLineMetrics
+    }
+
+    private var entries: [Entry] = []
 
     func metrics(for line: LyricLine, identity: LyricsTrackIdentity? = nil) -> LyricsLineMetrics {
-        // Include the full word segmentation, not just text/start. A line that
-        // changes from one QRC word to several must never reuse old width
-        // arrays with a new word index.
-        let identityKey = identity.map {
-            "\($0.title)\u{1f}\($0.artist)\u{1f}\($0.album)\u{1f}\($0.durationSeconds)"
-        } ?? ""
-        let wordsKey = line.words.map {
-            "\($0.start)\u{1f}\($0.duration)\u{1f}\($0.text)"
-        }.joined(separator: "\u{1e}")
-        let key = "\(identityKey)\u{1d}\(line.start)\u{1d}\(line.text)\u{1d}\(wordsKey)"
-        if let value = entries[key] { return value }
-        let value = LyricsLineMetrics(line: line)
-        entries[key] = value
-        order.append(key)
-        if order.count > 8 {
-            let old = order.removeFirst()
-            entries.removeValue(forKey: old)
+        // Check the newest line first. LyricLine equality includes the entire
+        // segmentation, without serializing every timestamp and word on a hit.
+        if let hit = entries.last(where: { $0.metrics.line == line && $0.identity == identity }) {
+            return hit.metrics
         }
+        let value = LyricsLineMetrics(line: line)
+        if entries.count == 8 { entries.removeFirst() }
+        entries.append(Entry(identity: identity, metrics: value))
         return value
     }
 }

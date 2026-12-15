@@ -214,18 +214,18 @@ enum MusicPresentationVerification {
                 // were removed from the UI are fixed and must ignore legacy keys.
                 let draft = SettingsDraft(defaults: qaDefaults)
                 model.title = "设置联动验证"
-                model.mediaBundleIdentifier = "com.test.player"
-                model.frontmostBundleIdentifier = "com.apple.finder"
+                model.playbackSource.bundleIdentifier = "com.test.player"
+                model.playbackSource.frontmostBundleIdentifier = "com.apple.finder"
                 let fixed = model.settings.musicPreferences
                 check("fixed music policies ignore legacy values",
                       fixed.idleDuration == 3 && !fixed.disableWaveform && !fixed.disableArtworkFlip
                       && !fixed.hideWhileSourceIsActive && !fixed.hideSongTitleExtras
                       && fixed.quickPeekEnabled && fixed.whenSongChanges && fixed.peekDuration == 2)
                 check("compact waveform remains enabled", model.showsMusicActivity && model.showsCompactWaveform)
-                model.frontmostBundleIdentifier = model.mediaBundleIdentifier
+                model.playbackSource.frontmostBundleIdentifier = model.playbackSource.bundleIdentifier
                 await settle(0.1)
                 check("source foreground no longer hides the music activity", model.showsMusicActivity && model.hasTrack)
-                model.frontmostBundleIdentifier = "com.apple.finder"
+                model.playbackSource.frontmostBundleIdentifier = "com.apple.finder"
                 let reloaded = RevivalSettings(defaults: qaDefaults)
                 check("retained visible settings survive a new settings instance", reloaded.musicPreferences == model.settings.musicPreferences)
 
@@ -391,7 +391,7 @@ enum MusicPresentationVerification {
                 model.title = "耳机按钮样式检查"; model.artist = "合成数据 · 非原版画面"
                 model.output = AudioOutputState(uid:"appearance",name:"AirPods Pro 2",modelUID:"2014 4c",kind:"bluetooth")
                 coordinator.expand(); await settle()
-                check("playback output uses recovered Pro symbol", model.output.symbol == "airpods.pro")
+                check("playback output uses recovered Pro symbol", model.audioOutputStore.route.symbol == "airpods.pro")
                 try capture("headphone-output-button")
                 coordinator.collapse(); await settle()
 
@@ -480,7 +480,7 @@ enum MusicPresentationVerification {
 /// Deterministic renders of our own settings view hierarchy. No external
 /// application polling, permissions, commands, or production preference writes.
 enum SettingsVerification {
-    @MainActor static func run(model: AppModel, output: String) {
+    @MainActor static func run(output: String) {
         Task { @MainActor in
             do {
                 let directory = URL(fileURLWithPath: output, isDirectory: true)
@@ -502,7 +502,7 @@ enum SettingsVerification {
                     openBluetoothSettings: {},
                     openLoginSettings: {},
                     openCalendarSettings: {})
-                let root = SettingsView(model:model,settings:settings,navigation:navigation,
+                let root = SettingsView(settings:settings,navigation:navigation,
                                         draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .active).environment(\.colorScheme, .light)
                 let (window, host) = SettingsWindowFactory.make(rootView: root)
@@ -593,23 +593,23 @@ enum SettingsVerification {
                 // SettingsIcon, so these captures exercise the recovered
                 // calendar branch rather than the card's badge clock.
                 host.appearance = NSAppearance(named: .darkAqua)
-                host.rootView = SettingsView(model:model,settings:settings,navigation:navigation,
+                host.rootView = SettingsView(settings:settings,navigation:navigation,
                                              draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .active).environment(\.colorScheme, .dark)
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 try capture("Calendar-dark")
-                host.rootView = SettingsView(model:model,settings:settings,navigation:navigation,
+                host.rootView = SettingsView(settings:settings,navigation:navigation,
                                              draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .inactive).environment(\.colorScheme, .dark)
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 try capture("Calendar-inactive-dark")
                 host.appearance = NSAppearance(named: .aqua)
-                host.rootView = SettingsView(model:model,settings:settings,navigation:navigation,
+                host.rootView = SettingsView(settings:settings,navigation:navigation,
                                              draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .inactive).environment(\.colorScheme, .light)
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 try capture("Calendar-inactive")
-                host.rootView = SettingsView(model:model,settings:settings,navigation:navigation,
+                host.rootView = SettingsView(settings:settings,navigation:navigation,
                                              draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .active).environment(\.colorScheme, .light)
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -630,7 +630,7 @@ enum SettingsVerification {
                 draft.binding("showOnDisplay", "All displays").wrappedValue = "Main display"
                 navigation.page = .nowPlaying; navigation.revealBottom = false
                 host.appearance = NSAppearance(named: .darkAqua)
-                host.rootView = SettingsView(model:model,settings:settings,navigation:navigation,
+                host.rootView = SettingsView(settings:settings,navigation:navigation,
                                              draft:draft,permissions:permissions)
                     .environment(\.controlActiveState, .active).environment(\.colorScheme, .dark)
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -707,10 +707,14 @@ enum SystemMediaVerification {
                 let source = SystemMediaSource()
                 var snapshots = 0
                 var latest: SystemMediaSnapshot?
+                var hasArtworkData = false
                 var errors: [String] = []
-                source.onSnapshot = { snapshot in
+                source.setFrameHandler { frame in
                     snapshots += 1
-                    if let snapshot { latest = snapshot }
+                    if let frame {
+                        latest = frame.snapshot
+                        hasArtworkData = (frame.artworkByteCount ?? 0) > 0
+                    }
                 }
                 source.onError = { errors.append($0) }
                 source.start()
@@ -727,9 +731,9 @@ enum SystemMediaVerification {
                 let stoppedSnapshots = snapshots
                 var restartedSnapshot = false
                 let restartToken = snapshots
-                source.onSnapshot = { snapshot in
+                source.setFrameHandler { frame in
                     snapshots += 1
-                    if snapshot != nil, snapshots > restartToken { restartedSnapshot = true }
+                    if frame != nil, snapshots > restartToken { restartedSnapshot = true }
                 }
                 source.start()
                 let restartDeadline = Date().addingTimeInterval(3.5)
@@ -746,7 +750,7 @@ enum SystemMediaVerification {
                     "playing": latest?.playing ?? false,
                     "durationValid": latest.map { MediaProgressState.validDuration($0.duration) } ?? false,
                     "elapsedWithinDuration": latest.map { $0.elapsed <= $0.duration + 0.001 } ?? false,
-                    "hasArtworkData": latest.map { ($0.artwork?.count ?? 0) > 0 } ?? false,
+                    "hasArtworkData": hasArtworkData,
                     "contentItemIdentifierPresent": latest.map { !$0.contentItemIdentifier.isEmpty } ?? false,
                     "prohibitsSkip": latest?.prohibitsSkip ?? false,
                     "streamStoppedBeforeRestart": afterStop >= 0 && stoppedSnapshots == afterStop || afterStop == 0,
@@ -785,26 +789,43 @@ enum MenuBarIconVerification {
             let menuIconData = menuIconURL.flatMap { try? Data(contentsOf: $0) }
             let menuIconSHA = menuIconData.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
 
-            func render(_ image: NSImage?, pixels: Int, name: String) -> [String: Any]? {
-                guard let image,
-                      let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+            // Render at the template's actual aspect ratio. In the contrast
+            // previews, tint the alpha mask before compositing the background.
+            func templateBitmap(_ image: NSImage?, height: Int, foreground: NSColor? = nil,
+                                background: NSColor? = nil) -> NSBitmapImageRep? {
+                guard let image, image.size.width > 0, image.size.height > 0 else { return nil }
+                let width = Int((CGFloat(height) * image.size.width / image.size.height).rounded())
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
                                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
                       let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
                 NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
                 NSGraphicsContext.current = context
-                image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels),
-                           from: .zero, operation: .sourceOver, fraction: 1)
+                let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+                image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1)
+                if let foreground, image.isTemplate {
+                    foreground.setFill()
+                    bounds.fill(using: .sourceIn)
+                }
+                if let background {
+                    background.setFill()
+                    bounds.fill(using: .destinationOver)
+                }
                 context.flushGraphics()
-                NSGraphicsContext.restoreGraphicsState()
-                guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+                return rep
+            }
+
+            func render(_ image: NSImage?, pixels: Int, name: String) -> [String: Any]? {
+                guard let rep = templateBitmap(image, height: pixels),
+                      let png = rep.representation(using: .png, properties: [:]) else { return nil }
                 let url = directory.appendingPathComponent(name + ".png")
                 try? png.write(to: url)
                 var colorful = 0
                 var sampled = 0
                 let step = max(1, pixels / 64)
                 for y in stride(from: 0, to: pixels, by: step) {
-                    for x in stride(from: 0, to: pixels, by: step) {
+                    for x in stride(from: 0, to: rep.pixelsWide, by: step) {
                         guard let color = rep.colorAt(x: x, y: y), color.alphaComponent > 0.5 else { continue }
                         sampled += 1
                         if color.saturationComponent > 0.15 { colorful += 1 }
@@ -813,35 +834,26 @@ enum MenuBarIconVerification {
                 return [
                     "path": url.path,
                     "pixels": pixels,
+                    "width": rep.pixelsWide,
+                    "height": rep.pixelsHigh,
                     "bytes": png.count,
                     "sha256": SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined(),
                     "cornerAlphas": [rep.colorAt(x: 2, y: 2)?.alphaComponent ?? -1,
-                                     rep.colorAt(x: pixels - 3, y: 2)?.alphaComponent ?? -1,
+                                     rep.colorAt(x: rep.pixelsWide - 3, y: 2)?.alphaComponent ?? -1,
                                      rep.colorAt(x: 2, y: pixels - 3)?.alphaComponent ?? -1,
-                                     rep.colorAt(x: pixels - 3, y: pixels - 3)?.alphaComponent ?? -1],
+                                     rep.colorAt(x: rep.pixelsWide - 3, y: pixels - 3)?.alphaComponent ?? -1],
                     "sampledOpaquePixels": sampled,
                     "colorfulFraction": sampled > 0 ? Double(colorful) / Double(sampled) : 0
                 ]
             }
 
-            func imagePreview(background: NSColor, name: String) -> [String: Any]? {
-                guard let image,
-                      let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 36, pixelsHigh: 36,
-                                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-                      let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = context
-                background.setFill()
-                NSRect(x: 0, y: 0, width: 36, height: 36).fill()
-                image.draw(in: NSRect(x: 0, y: 0, width: 36, height: 36),
-                           from: .zero, operation: .sourceOver, fraction: 1)
-                context.flushGraphics()
-                NSGraphicsContext.restoreGraphicsState()
-                guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+            func imagePreview(foreground: NSColor, background: NSColor, name: String) -> [String: Any]? {
+                guard let rep = templateBitmap(image, height: 36, foreground: foreground, background: background),
+                      let png = rep.representation(using: .png, properties: [:]) else { return nil }
                 let url = directory.appendingPathComponent(name + ".png")
                 try? png.write(to: url)
-                return ["path": url.path, "pixels": 36, "bytes": png.count,
+                return ["path": url.path, "pixels": 36, "width": rep.pixelsWide, "height": rep.pixelsHigh,
+                        "bytes": png.count,
                         "background": background.description,
                         "note": "offscreen grayscale image preview, not a real menu-bar capture"]
             }
@@ -886,9 +898,9 @@ enum MenuBarIconVerification {
                 "app_bundle_icon_sha256": iconSHA ?? NSNull(),
                 "menubar_icon_path": menuIconURL?.path ?? NSNull(),
                 "menubar_icon_sha256": menuIconSHA ?? NSNull(),
-                "menubar_source": "Borderless ribbon V template PNG representations (20/40/60 pixels); isTemplate=true",
-                "desaturation_method": "system template tint from ribbon alpha mask",
-                "source_set": "generated borderless ribbon V based on user light artwork",
+                "menubar_source": "Listener template PNGs (22×18, 44×36, 66×54 pixels)",
+                "desaturation_method": "system template tint from alpha mask",
+                "source_set": "Resources/MenuBarIcon-Listener",
                 "source_is_full_app_icon": false,
                 "status_item_length": statusItem.length,
                 "button_image_present": image != nil,
@@ -904,9 +916,9 @@ enum MenuBarIconVerification {
                 "rendered_18": render(image, pixels: 18, name: "status-button-18") ?? NSNull(),
                 "rendered_36": render(image, pixels: 36, name: "status-button-36") ?? NSNull(),
                 "rendered_54": render(image, pixels: 54, name: "status-button-54") ?? NSNull(),
-                "grayscale_preview_light": imagePreview(background: NSColor(srgbRed: 0.867, green: 0.898, blue: 0.925, alpha: 1),
+                "grayscale_preview_light": imagePreview(foreground: .black, background: NSColor(srgbRed: 0.867, green: 0.898, blue: 0.925, alpha: 1),
                                                         name: "grayscale-preview-light") ?? NSNull(),
-                "grayscale_preview_dark": imagePreview(background: NSColor(srgbRed: 0.110, green: 0.110, blue: 0.118, alpha: 1),
+                "grayscale_preview_dark": imagePreview(foreground: .white, background: NSColor(srgbRed: 0.110, green: 0.110, blue: 0.118, alpha: 1),
                                                        name: "grayscale-preview-dark") ?? NSNull(),
                 "window": windowInfo,
                 "status_item_window_capture": windowCapture ?? NSNull(),

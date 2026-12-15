@@ -8,15 +8,27 @@ import SwiftUI
 /// alive.
 @MainActor
 final class MenuBarPanelVisibility: ObservableObject {
-    @Published var monitorVisible = true
-    @Published var calendarVisible = true
+    @Published private var monitor = true
+    @Published private var calendar = true
+
+    // Reapplying preferences can repair the status items without invalidating
+    // the open popover when both sections are already in the requested state.
+    var monitorVisible: Bool {
+        get { monitor }
+        set { if monitor != newValue { monitor = newValue } }
+    }
+
+    var calendarVisible: Bool {
+        get { calendar }
+        set { if calendar != newValue { calendar = newValue } }
+    }
 }
 
 /// One Calmon-material panel: a compact three-column monitor card followed by the
 /// existing calendar content. The outer ScrollView is the only scroll view;
 /// CalmonCalendarView is embedded with its own scroll disabled.
 struct CalendarMonitorSharedView: View {
-    @Bindable var monitor: SystemMonitor
+    let monitor: SystemMonitor
     let calendar: CalmonCalendarModel
     @ObservedObject var visibility: MenuBarPanelVisibility
     let maxHeight: CGFloat
@@ -26,7 +38,7 @@ struct CalendarMonitorSharedView: View {
         ScrollView(.vertical) {
             VStack(spacing: 0) {
                 if visibility.monitorVisible {
-                    MonitorSummaryCard(snapshot: monitor.snapshot)
+                    MonitorSummarySection(monitor: monitor)
                 }
                 if visibility.calendarVisible {
                     CalmonCalendarView(
@@ -46,14 +58,32 @@ struct CalendarMonitorSharedView: View {
     }
 }
 
-struct MonitorSummaryCard: View {
-    let snapshot: SystemMonitor.Snapshot
+/// Keep snapshot observation local to the visible monitor section. The
+/// calendar, focus and scroll container have no dependency on sampling.
+struct MonitorSummarySection: View {
+    let monitor: SystemMonitor
 
-    private var memoryTotal: String { snapshot.memory.map { UIStyle.memoryCapacityString($0.total) } ?? "--" }
-    private var memoryRemaining: String { snapshot.memory?.unusedCapacity.map(UIStyle.memoryRemainingString) ?? "--" }
-    private var diskTotal: String { snapshot.disk.map { UIStyle.diskCapacityString($0.total) } ?? "--" }
-    private var diskRemaining: String { snapshot.disk.map { UIStyle.diskCapacityString($0.available) } ?? "--" }
-    private var uptime: String { snapshot.uptime.isEmpty ? "--" : snapshot.uptime }
+    var body: some View {
+        MonitorSummaryCard(snapshot: monitor.snapshot).equatable()
+    }
+}
+
+/// The visible and spoken labels share one formatted value per field. Changes
+/// below display precision and unrelated CPU samples keep the same grid.
+struct MonitorSummaryCard: View, Equatable {
+    private let memoryTotal: String
+    private let memoryRemaining: String
+    private let diskTotal: String
+    private let diskRemaining: String
+    private let uptime: String
+
+    init(snapshot: SystemMonitor.Snapshot) {
+        memoryTotal = snapshot.memory.map { UIStyle.memoryCapacityString($0.total) } ?? "--"
+        memoryRemaining = snapshot.memory?.unusedCapacity.map(UIStyle.memoryRemainingString) ?? "--"
+        diskTotal = snapshot.disk.map { UIStyle.diskCapacityString($0.total) } ?? "--"
+        diskRemaining = snapshot.disk.map { UIStyle.diskCapacityString($0.available) } ?? "--"
+        uptime = MonitorSummaryFormat.uptime(snapshot.uptime)
+    }
 
     var accessibilityText: String {
         "内存 \(memoryTotal)，剩余 \(memoryRemaining)，磁盘 \(diskTotal)，剩余 \(diskRemaining)，\(uptime)"

@@ -189,7 +189,7 @@ final class LyricsDiagnostics {
             "utc": ISO8601DateFormatter().string(from: Date()),
             "monotonic": now,
             "systemLocked": systemLocked ?? false,
-            "modelSessionLocked": model?.isSessionLocked ?? false,
+            "modelSessionLocked": model?.lockScreen.isSessionLocked ?? false,
             "lyricsSwitch": model?.settings.musicPreferences.showLyrics ?? false,
             "nativeLive": entries.count,
             "nativeActive": instances.filter { $0["active"] as? Bool == true }.count,

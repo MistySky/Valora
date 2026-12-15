@@ -13,7 +13,7 @@ enum CodexNotchDemand: Equatable {
                         displaysAsleep: AnyPublisher<Bool, Never>,
                         makeProvider: @escaping @MainActor () -> CodexUsageProvider) -> AnyCancellable {
         let desktopAvailable = model.$notchSurfaceOnScreen
-            .combineLatest(model.$isSessionLocked, systemLocked, displaysAsleep)
+            .combineLatest(model.lockScreen.$isSessionLocked, systemLocked, displaysAsleep)
             .map { visible, lockPresentation, locked, asleep in
                 visible && !lockPresentation && !locked && !asleep
             }

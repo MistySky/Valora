@@ -126,7 +126,7 @@ final class LaunchPolicyTests: XCTestCase {
             "LyricsVerification.swift", "MultiDisplayVerification.swift", "FluidityAudit.swift",
             "MenuBarMemoryAudit.swift", "CalendarFixedWindowAudit.swift", "CalendarPopoverAudit.swift",
             "LockCardPreview.swift", "MenuBarAuditValidity.swift",
-            "ResourceBaselineAudit.swift"
+            "ResourceBaselineAudit.swift", "AppDelegate+Development.swift", "PreviewPermissions.swift"
         ]
         for name in gated {
             let text = try String(contentsOf: root.appendingPathComponent("Sources/Valora/\(name)"),
@@ -174,11 +174,14 @@ final class LaunchPolicyTests: XCTestCase {
             if !developmentConditions.contains(true) { sharedLines.append(String(line)) }
         }
         XCTAssertTrue(developmentConditions.isEmpty, "unclosed compile condition")
-        let shared = ["model.media = MediaController(model)",
-                      "model.audio = AudioOutputController(model)",
-                      "model.bluetooth = ConnectivityController(model",
+        let shared = ["DesktopControllers(model: model, media: MediaController(model)",
+                      "audio: AudioOutputController(model)",
+                      "bluetooth: ConnectivityController(model",
+                      "let controllers = constructControllers()",
                       "coordinator = WindowCoordinator(model)",
-                      "lockMusic = LockMusicCoordinator("]
+                      "lockMusic = LockMusicCoordinator(",
+                      "let session = DesktopServices(controllers: controllers",
+                      "session.start()"]
         for needle in shared {
             XCTAssertTrue(sharedLines.contains { $0.contains(needle) },
                           "shared launch code is inside a development region: \(needle)")
@@ -242,15 +245,32 @@ final class LaunchPolicyTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let delegate = try String(contentsOf: root.appendingPathComponent("Sources/Valora/AppDelegate.swift"),
                                   encoding: .utf8)
-        let rejection = try XCTUnwrap(delegate.range(of: "LaunchPolicy.developmentStartupRejection(startupMode)"))
-        let controllers = try XCTUnwrap(delegate.range(of: "model.media = MediaController(model)"))
+        let development = try String(contentsOf: root.appendingPathComponent("Sources/Valora/AppDelegate+Development.swift"),
+                                     encoding: .utf8)
+        XCTAssertTrue(development.hasPrefix("#if VALORA_DEVELOPMENT"))
+        let rejection = try XCTUnwrap(development.range(of: "LaunchPolicy.developmentStartupRejection(startupMode)"))
+        let controllers = try XCTUnwrap(development.range(of: "constructControllers()"))
         XCTAssertLessThan(rejection.lowerBound, controllers.lowerBound,
                           "unsupported development modes must be rejected before controllers exist")
 
-        let preview = try XCTUnwrap(delegate.range(of: "lockCardPreview = LockCardPreviewController(model)"))
-        let services = try XCTUnwrap(delegate.range(of: "model.media.start()"))
-        XCTAssertLessThan(preview.lowerBound, services.lowerBound,
-                          "the isolated lock preview must return before real services start")
+        let preview = try XCTUnwrap(development.range(of: "lockCardPreview = LockCardPreviewController(model)"))
+        XCTAssertLessThan(controllers.lowerBound, preview.lowerBound)
+        XCTAssertFalse(development.contains("DesktopServices("))
+        XCTAssertFalse(development.contains("CommandLine.arguments"))
+        let gate = try XCTUnwrap(delegate.range(of: "guard startupMode == .production else"))
+        let services = try XCTUnwrap(delegate.range(of: "startProduction()"))
+        XCTAssertLessThan(gate.lowerBound, services.lowerBound)
+        let earlyExit = delegate[gate.upperBound..<services.lowerBound]
+        XCTAssertTrue(earlyExit.contains("launchDevelopment()"))
+        XCTAssertTrue(earlyExit.contains("return"))
+        let runtime = try String(contentsOf: root.appendingPathComponent("Sources/Valora/DesktopServices.swift"),
+                                 encoding: .utf8)
+        XCTAssertFalse(runtime.contains("#if VALORA_DEVELOPMENT"))
+        for source in ["media", "audio", "bluetooth"] {
+            XCTAssertFalse(development.contains("model.\(source).start()"))
+            XCTAssertFalse(development.contains("controllers.\(source).start()"))
+            XCTAssertTrue(runtime.contains("controllers.\(source).start()"))
+        }
     }
 
     /// Compile-time proof that the debug QA entry points still exist. These

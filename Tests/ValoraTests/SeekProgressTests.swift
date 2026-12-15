@@ -17,12 +17,19 @@ final class SeekProgressTests: XCTestCase {
         var initial: SystemMediaSnapshot?
         var commandResult = true
         var deferCompletion = false
+        var failOnStop = false
         private(set) var commands: [[String]] = []
         private(set) var expectedSnapshots: [SystemMediaSnapshot] = []
         private var pendingCompletions: [@MainActor (Bool) -> Void] = []
 
         func start() { if let initial { onSnapshot?(initial) } }
-        func stop() {}
+        func stop() {
+            if failOnStop {
+                finishPending(false)
+                onSnapshot?(initial)
+                onError?("retired adapter")
+            }
+        }
         func perform(_ arguments: [String], expected: SystemMediaSnapshot, requireSameTrack: Bool,
                      completion: @escaping @MainActor (Bool) -> Void) {
             commands.append(arguments)
@@ -100,7 +107,7 @@ final class SeekProgressTests: XCTestCase {
         XCTAssertNotNil(original.artwork)
         XCTAssertNotNil(model.artwork)
         system.deferCompletion = true
-        controller.command(4)
+        controller.command(.next)
         controller.seek(90)
         XCTAssertEqual(system.expectedSnapshots.count, 2)
         for expected in system.expectedSnapshots {
@@ -135,11 +142,71 @@ final class SeekProgressTests: XCTestCase {
         XCTAssertNotEqual(model.artworkIdentity, firstID)
         system.push(snapshot(playing: false, elapsed: 16))
         XCTAssertTrue(model.artwork === replacement, "a same-track gap retains the current cover")
+        var global = 0
+        let changes = model.objectWillChange.sink { global += 1 }
         system.push(blue)
-        XCTAssertNotNil(model.artwork)
+        changes.cancel()
+        XCTAssertTrue(model.artwork === replacement)
+        XCTAssertEqual(model.elapsed, blue.elapsed)
+        XCTAssertEqual(global, 0)
         system.push(snapshot(playing: false, elapsed: 0, identity: "next", title: "Next"))
         XCTAssertNil(model.artwork)
         XCTAssertEqual(model.artworkIdentity, "")
+    }
+
+    func testCurrentCoverIsAuthoritativeAfterManualReplacementAndDecodeFailure() throws {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        let red = try coveredTrack(.red)
+        system.initial = red
+        controller.start()
+        let identity = model.artworkIdentity
+        let manual = try XCTUnwrap(ArtworkImage.prepare(try XCTUnwrap(coveredTrack(.blue).artwork)))
+        model.artwork = manual
+        XCTAssertNotEqual(model.artworkIdentity, identity)
+        system.push(red)
+        XCTAssertEqual(model.artworkIdentity, identity)
+        model.artwork = nil
+        system.push(red)
+        XCTAssertEqual(model.artworkIdentity, identity)
+
+        let broken = try XCTUnwrap(SystemMediaSnapshot([
+            "bundleIdentifier": "com.test.player", "title": "Track", "artist": "Artist",
+            "album": "Album", "contentItemIdentifier": "track", "durationMicros": 236_000_000,
+            "artworkData": Data([1, 2, 3]).base64EncodedString()
+        ]))
+        XCTAssertEqual(broken.identity, red.identity)
+        system.push(broken)
+        XCTAssertNil(model.artwork)
+        XCTAssertTrue(model.artworkColors.isEmpty)
+        system.push(red)
+        XCTAssertEqual(model.artworkIdentity, identity)
+    }
+
+    func testSameCoverOnAnotherTrackStillReplacesTheImageAndRoutesTheTrack() throws {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        let red = try coveredTrack(.red)
+        system.initial = red
+        controller.start()
+        let image = try XCTUnwrap(model.artwork)
+        let identity = model.artworkIdentity
+        let routes = TrackChangeSpy()
+        model.trackChangeReceiver = routes
+        let next = try XCTUnwrap(SystemMediaSnapshot([
+            "bundleIdentifier": "com.test.player", "title": "Next", "artist": "Artist",
+            "album": "Album", "contentItemIdentifier": "track", "durationMicros": 236_000_000,
+            "artworkData": try XCTUnwrap(red.artwork).base64EncodedString()
+        ]))
+        system.push(next)
+        XCTAssertFalse(model.artwork === image)
+        XCTAssertEqual(model.artworkIdentity, identity)
+        XCTAssertEqual(model.title, "Next")
+        XCTAssertEqual(routes.received.count, 1)
+        system.push(nil)
+        XCTAssertNil(model.artwork)
+        system.push(next)
+        XCTAssertEqual(model.artworkIdentity, identity)
     }
 
     func testSeekShowsTheDroppedPositionImmediately() {
@@ -169,6 +236,58 @@ final class SeekProgressTests: XCTestCase {
         }
     }
 
+    func testUnconfirmedReportUpdatesMetadataButOnlyFailurePublishesItsPosition() {
+        let (model, controller, system, _, suite) = make(playing: true)
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        controller.start()
+        system.deferCompletion = true
+        var samples: [PlaybackProgress.Snapshot] = []
+        let token = model.progress.$snapshot.dropFirst().sink { samples.append($0) }
+        defer { token.cancel() }
+
+        controller.seek(90)
+        system.push(snapshot(playing: false, elapsed: 35, duration: 240))
+        XCTAssertFalse(model.playing)
+        XCTAssertEqual(model.duration, 240)
+        XCTAssertEqual(samples.map(\.elapsed), [90])
+        XCTAssertEqual(samples.map(\.lyrics.elapsed), [90])
+        system.finishPending(false)
+        XCTAssertEqual(samples.map(\.elapsed), [90, 35])
+        XCTAssertEqual(samples.map(\.lyrics.elapsed), [90, 35])
+        XCTAssertNotNil(model.playbackSource.error)
+    }
+
+    func testRetiredSeekCannotReachSameSongAfterSourceLoss() {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        controller.start()
+        system.deferCompletion = true
+        controller.seek(75)
+        system.push(nil)
+        system.push(snapshot(playing: false, elapsed: 8))
+        controller.seek(75)
+        let current = model.progress.snapshot
+        system.finishNextPending(false)
+        XCTAssertNil(model.playbackSource.error)
+        XCTAssertEqual(model.progress.snapshot, current)
+        system.finishNextPending(false)
+        XCTAssertEqual(model.elapsed, 8)
+        XCTAssertNotNil(model.playbackSource.error)
+    }
+
+    func testSynchronousSeekFailureDuringStopCannotRestoreOldProgress() {
+        let (model, controller, system, _, suite) = make()
+        defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+        controller.start()
+        system.deferCompletion = true
+        system.failOnStop = true
+        controller.seek(75)
+        let before = model.progress.snapshot
+        controller.stop()
+        XCTAssertEqual(model.progress.snapshot, before)
+        XCTAssertNil(model.playbackSource.error)
+    }
+
     func testConfirmedSeekUsesTheSourcePosition() {
         let (model, controller, system, _, suite) = make()
         defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
@@ -195,7 +314,7 @@ final class SeekProgressTests: XCTestCase {
             system.finishPending(false)
             XCTAssertEqual(model.elapsed, 30, accuracy: 0.2,
                            "a rejected seek must return to the source position")
-            XCTAssertNotNil(model.mediaError)
+            XCTAssertNotNil(model.playbackSource.error)
         }
     }
 
@@ -226,7 +345,7 @@ final class SeekProgressTests: XCTestCase {
         XCTAssertNotNil(before.lyrics.correctionHold)
         system.finishPending(false)
         XCTAssertEqual(model.progress.snapshot, before)
-        XCTAssertNil(model.mediaError)
+        XCTAssertNil(model.playbackSource.error)
     }
 
     func testLateSeekFailureAfterConfirmationDoesNotRepublishOrReportError() {
@@ -239,7 +358,7 @@ final class SeekProgressTests: XCTestCase {
         let confirmed = model.progress.snapshot
         system.finishPending(false)
         XCTAssertEqual(model.progress.snapshot, confirmed)
-        XCTAssertNil(model.mediaError)
+        XCTAssertNil(model.playbackSource.error)
     }
 
     func testPlayingSeekKeepsAdvancingFromTheDroppedPosition() {
@@ -283,6 +402,7 @@ final class SeekProgressTests: XCTestCase {
         scheduler.fire()
         XCTAssertEqual(model.elapsed, 30, accuracy: 0.3,
                        "without confirmation the source position wins again")
+        XCTAssertEqual(scheduler.liveCount, 0, "expired paused seeks must release their timer")
         withExtendedLifetime(model) {}
     }
 

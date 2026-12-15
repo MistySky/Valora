@@ -10,8 +10,12 @@
 @end
 
 static NSArray *paired;
+static int outputReads, details;
 @implementation FixtureDevice
 + (NSArray *)pairedDevices { return paired; }
+- (unsigned short)pnpProductID { details++; return 7; }
+- (unsigned short)pnpVendorID { details++; return 8; }
+- (unsigned char)batteryPercentCase { details++; return 66; }
 @end
 
 static int listReads;
@@ -26,6 +30,7 @@ static OSStatus readSize(AudioObjectID object, const AudioObjectPropertyAddress 
 
 static OSStatus readData(AudioObjectID object, const AudioObjectPropertyAddress *a,
                          UInt32 q, const void *qualifier, UInt32 *size, void *data) {
+    if (object == 20 || a->mSelector == kAudioHardwarePropertyDefaultOutputDevice) outputReads++;
     switch (a->mSelector) {
         case kAudioHardwarePropertyDevices: {
             AudioDeviceID ids[] = {21, 22};
@@ -63,13 +68,21 @@ static FixtureDevice *device(NSString *address, NSString *name) {
     return device;
 }
 
-static int check(NSArray *devices, NSArray *expectedIDs, NSArray *expectedModels, int expectedReads) {
+static int check(NSArray *devices, NSArray *expectedIDs, NSArray *expectedModels, int expectedReads, int expectedOutput) {
     paired = devices;
     listReads = 0;
+    outputReads = details = 0;
     NSArray *rows = ARConnectedAudioDevices();
     BOOL ok = [[rows valueForKey:@"id"] isEqual:expectedIDs]
            && [[rows valueForKey:@"modelUID"] isEqual:expectedModels]
-           && listReads == expectedReads;
+           && listReads == expectedReads && outputReads == expectedOutput
+           && details == 3 * (int)rows.count;
+    for (NSDictionary *row in rows) {
+        ok &= [row[@"productID"] intValue] == 7 && [row[@"vendorID"] intValue] == 8
+           && [row[@"case"] intValue] == 66;
+        if ([row[@"active"] boolValue]) ok &= [row[@"name"] isEqual:@"Active output"];
+    }
+    printf("output reads=%d details=%d ", outputReads, details);
     printf("rows=%lu model list queries=%d expected=%d %s\n",
            (unsigned long)rows.count, listReads, expectedReads, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
@@ -82,12 +95,14 @@ int main(void) { @autoreleasepool {
     FixtureDevice *disconnected = device(@"BB", @"AirPods");
     disconnected.isConnected = NO;
     fallbackModel = @"model1";
-    int failures = check(@[], @[], @[], 0);
-    failures += check(@[disconnected, device(@"DD", @"Speaker")], @[], @[], 0);
-    failures += check(@[active], @[@"aa"], @[@"active"], 0);
-    failures += check(@[other, third], @[@"bb", @"cc"], @[@"model1", @"model1"], 1);
+    int failures = check(@[], @[], @[], 0, 0);
+    failures += check(@[disconnected], @[], @[], 0, 0);
+    failures += check(@[device(@"", @"AirPods")], @[@""], @[@""], 0, 0);
+    failures += check(@[disconnected, device(@"DD", @"Speaker")], @[], @[], 0, 2);
+    failures += check(@[active], @[@"aa"], @[@"active"], 0, 4);
+    failures += check(@[other, third], @[@"bb", @"cc"], @[@"model1", @"model1"], 1, 2);
     fallbackModel = @"model2";
-    failures += check(@[other, active], @[@"bb", @"aa"], @[@"model2", @"active"], 1);
-    failures += check(@[device(@"FF", @"AirPods")], @[@"ff"], @[@""], 1);
+    failures += check(@[other, active], @[@"bb", @"aa"], @[@"model2", @"active"], 1, 4);
+    failures += check(@[device(@"FF", @"AirPods")], @[@"ff"], @[@""], 1, 2);
     return failures ? 1 : 0;
 } }

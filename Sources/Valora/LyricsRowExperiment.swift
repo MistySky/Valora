@@ -50,9 +50,9 @@ struct LyricsRowFallbackState: Equatable {
 }
 
 /// Desktop lyric row used by `NotchView` at the floating / inline / expanded
-/// call sites. The lock screen keeps calling `CompactLyricsView` directly.
+/// call sites. Only the selected renderer needs to observe playback state.
 struct DesktopLyricsRow: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let width: CGFloat
     var rowHeight: CGFloat = 32
     var showsNote: Bool = true
@@ -69,11 +69,12 @@ struct DesktopLyricsRow: View {
                                       showsNote: showsNote, horizontalInset: horizontalInset,
                                       centersNoteWhenEmpty: centersNoteWhenEmpty,
                                       auditRole: auditRole,
-                                      active: active ?? model.notchSurfaceOnScreen)
+                                      active: active)
         #else
         CompactLyricsView(model: model, width: width, rowHeight: rowHeight,
                           showsNote: showsNote, horizontalInset: horizontalInset,
-                          centersNoteWhenEmpty: centersNoteWhenEmpty, auditRole: auditRole)
+                          centersNoteWhenEmpty: centersNoteWhenEmpty, auditRole: auditRole,
+                          active: active)
         #endif
     }
 }
@@ -83,18 +84,24 @@ struct DesktopLyricsRow: View {
 @MainActor
 enum LyricsRowExperimentDebug {
     static var failHostRender = false
+    #if VALORA_DEVELOPMENT
+    static var onAutomaticHostCreated: (@MainActor (LyricsRowExperimentHost) -> Void)?
+    #endif
 }
 
 @MainActor
 final class LyricsRowExperimentHost: ObservableObject {
     @Published private(set) var failed = false
     @Published private(set) var displayedLine: LyricLine?
-    @Published private(set) var contentWidth: CGFloat?
+    // Only the synchronous metrics of displayedLine drive layout. The native
+    // width callback records its result without invalidating SwiftUI again.
+    private(set) var contentWidth: CGFloat?
     @Published private(set) var outgoing: NativeLyricsStaticLine?
     /// Desktop keyed-child presentation identity. The SwiftUI row uses this
     /// as `.id`; a real line change increments it exactly once.
     @Published private(set) var presentationID: UInt64 = 0
-    @Published private(set) var presentationLineKey = ""
+    // The key filters duplicate callbacks. Only presentationID drives .id.
+    private(set) var presentationLineKey = ""
     /// Viewport transition state, updated by a short 0.2s driver (one at a
     /// time). Offsets/opacities are the production ±26pt/0..1 values.
     @Published private(set) var incomingOffset: CGFloat = 0
@@ -134,7 +141,7 @@ final class LyricsRowExperimentHost: ObservableObject {
     /// mutate @Published state; the outer view owns activation/invalidation.
     private(set) var isActiveOwner = false
 
-    /// Called from the outer view initializer, before SwiftUI observes the
+    /// Called during initial owner setup, before SwiftUI observes the
     /// host. This only reserves identity/generation; no @Published state and
     /// no bridge callback can be produced yet.
     func prepareInitial(identity newIdentity: String) {
@@ -170,6 +177,13 @@ final class LyricsRowExperimentHost: ObservableObject {
         textPreparer.isAvailable = false
         textPreparer.close()
         stopTransition()
+    }
+
+    isolated deinit {
+        // RunLoop retains a repeating timer even after its weak target dies.
+        transitionTimer?.invalidate()
+        textPreparer.isAvailable = false
+        textPreparer.close()
     }
 
     /// Called by the freshly mounted keyed child. The weak reference is the
@@ -307,6 +321,9 @@ final class LyricsRowExperimentHost: ObservableObject {
     /// Debug observability: the 60Hz driver lives exactly during a real
     /// transition and is invalidated when the transition ends for any reason.
     var debugTransitionTimerActive: Bool { transitionTimer != nil }
+    #if VALORA_DEVELOPMENT
+    var debugTransitionTimer: Timer? { transitionTimer }
+    #endif
 
     private func applyTransition(progress: Double) {
         let eased = Self.easeInOut(min(1, max(0, progress)))
@@ -407,9 +424,7 @@ extension AppModel {
     /// displayed. Derive the owner from the source and lyric lookup inputs
     /// even while the asynchronous lookup is still loading.
     var lyricsPresentationIdentity: String {
-        let track = LyricsTrackIdentity(title: title, artist: artist, album: album, duration: duration)
-        return [mediaBundleIdentifier, track.title, track.artist, track.album,
-                String(track.durationSeconds)].joined(separator: "\u{0}")
+        lyricsRequest.identity.presentationKey(source: playbackSource.bundleIdentifier)
     }
 }
 
@@ -417,7 +432,8 @@ extension AppModel {
 /// replacing the text content. On failure the whole row is replaced by the
 /// shipped `CompactLyricsView` with exactly the production parameters.
 struct ExperimentalDesktopLyricsView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @ObservedObject private var updates: PlaybackViewUpdates
     let width: CGFloat
     var rowHeight: CGFloat = 32
     var showsNote: Bool = true
@@ -442,6 +458,7 @@ struct ExperimentalDesktopLyricsView: View {
          host: LyricsRowExperimentHost? = nil,
          playback: PlaybackProgress? = nil) {
         self.model = model
+        self.updates = model.lyricsUpdates
         self.width = width
         self.rowHeight = rowHeight
         self.showsNote = showsNote
@@ -451,11 +468,26 @@ struct ExperimentalDesktopLyricsView: View {
         self.active = active
         self.transitionStrategy = transitionStrategy
         self._playback = ObservedObject(wrappedValue: playback ?? model.progress)
-        let resolvedHost = host ?? LyricsRowExperimentHost()
-        resolvedHost.transitionStrategy = transitionStrategy
-        resolvedHost.prepareInitial(identity: resolvedHost.identity.isEmpty
-            ? model.lyricsPresentationIdentity : resolvedHost.identity)
-        _host = StateObject(wrappedValue: resolvedHost)
+        if let host {
+            // Injected owners can receive callbacks before a view is mounted.
+            host.transitionStrategy = transitionStrategy
+            if host.identity.isEmpty { host.prepareInitial(identity: model.lyricsPresentationIdentity) }
+            _host = StateObject(wrappedValue: host)
+        } else {
+            // Keep allocation inside StateObject's autoclosure. A parent update
+            // can recreate this view value while the same text host stays live.
+            _host = StateObject(wrappedValue: Self.makeHost(model: model, strategy: transitionStrategy))
+        }
+    }
+
+    private static func makeHost(model: AppModel, strategy: LyricsTransitionStrategy) -> LyricsRowExperimentHost {
+        let host = LyricsRowExperimentHost()
+        host.transitionStrategy = strategy
+        host.prepareInitial(identity: model.lyricsPresentationIdentity)
+        #if VALORA_DEVELOPMENT
+        LyricsRowExperimentDebug.onAutomaticHostCreated?(host)
+        #endif
+        return host
     }
 
     private var availableWidth: CGFloat { max(1, width - (showsNote ? 22 : 0)) }
@@ -507,7 +539,7 @@ struct ExperimentalDesktopLyricsView: View {
                 CompactLyricsView(model: model, width: width, rowHeight: rowHeight,
                                   showsNote: showsNote, horizontalInset: horizontalInset,
                                   centersNoteWhenEmpty: centersNoteWhenEmpty,
-                                  auditRole: auditRole)
+                                  auditRole: auditRole, active: active)
             } else if transitionStrategy == .build26SwiftUI {
                 keyedRow
             } else {
@@ -590,25 +622,26 @@ struct ExperimentalDesktopLyricsView: View {
 
     private var nativeRow: some View {
         NativeLyricsRowHost(snapshot: snapshot,
+                            displayPower: model.lyricsDisplayPower,
                             active: isActive,
                             diagnosticRole: auditRole,
                             host: host,
                             failRender: LyricsRowExperimentDebug.failHostRender,
-                            onLineChange: { line, outgoing, generation, identity in
+                            onLineChange: { [host] line, outgoing, generation, identity in
                                 DispatchQueue.main.async {
                                     host.reportLine(line, outgoing: outgoing,
                                                     generation: generation,
                                                     identity: identity)
                                 }
                             },
-                            onContentWidth: { width, generation, identity in
+                            onContentWidth: { [host] width, generation, identity in
                                 DispatchQueue.main.async {
                                     host.reportContentWidth(width,
                                                             generation: generation,
                                                             identity: identity)
                                 }
                             },
-                            onFailure: { generation, identity in
+                            onFailure: { [host] generation, identity in
                                 DispatchQueue.main.async {
                                     host.reportFailure(generation: generation,
                                                        identity: identity)
@@ -701,6 +734,10 @@ private struct StaticLyricsLineView: NSViewRepresentable {
     func updateNSView(_ view: StaticLyricsLineNSView, context: Context) {
         view.apply(staticLine)
     }
+
+    static func dismantleNSView(_ view: StaticLyricsLineNSView, coordinator: ()) {
+        view.clear()
+    }
 }
 
 @MainActor
@@ -733,6 +770,15 @@ final class StaticLyricsLineNSView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func clear() {
+        applied = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        base.contents = nil
+        accent.contents = nil
+        CATransaction.commit()
+    }
 
     func apply(_ staticLine: NativeLyricsStaticLine) {
         guard applied?.lineKey != staticLine.lineKey
@@ -829,6 +875,7 @@ struct NativeLyricsAppliedKey: Equatable {
 
 private struct NativeLyricsRowHost: NSViewRepresentable {
     let snapshot: NativeLyricsRowSnapshot
+    let displayPower: LyricsDisplayPower
     let active: Bool
     let diagnosticRole: String
     let host: LyricsRowExperimentHost
@@ -887,6 +934,7 @@ private struct NativeLyricsRowHost: NSViewRepresentable {
     }
 
     private func wire(_ view: NativeLyricsRowView) {
+        view.bindDisplayPower(displayPower)
         // Never publish @Published state from make/update; the owner identity
         // was reserved in the outer initializer and activation is owned by
         // onAppear/onChange.
@@ -895,17 +943,18 @@ private struct NativeLyricsRowHost: NSViewRepresentable {
         view.textPreparer = host.transitionStrategy == .build26SwiftUI ? host.textPreparer : nil
         let box = SwitchBox()
         view.onSwitchOutgoing = { box.outgoing = $0 }
-        view.onLineChange = { line in
+        // Capturing the entire representable would also retain its timeline.
+        view.onLineChange = { [onLineChange] line in
             let outgoing = box.outgoing
             box.outgoing = nil
             onLineChange(line, outgoing, generation, identity)
         }
-        view.onLineChangeWillApply = { [weak view] nextLine, outgoing in
+        view.onLineChangeWillApply = { [weak view, host] nextLine, outgoing in
             guard let view else { return false }
             return host.handoffToNextLine(from: view, nextLine: nextLine, outgoing: outgoing)
         }
-        view.onContentWidthChange = { width in onContentWidth(width, generation, identity) }
-        view.onRenderFailure = { onFailure(generation, identity) }
+        view.onContentWidthChange = { [onContentWidth] width in onContentWidth(width, generation, identity) }
+        view.onRenderFailure = { [onFailure] in onFailure(generation, identity) }
         view.debugFailImageRender = failRender ? [1] : []
     }
 

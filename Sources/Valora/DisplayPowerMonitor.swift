@@ -9,7 +9,13 @@ final class DisplayPowerMonitor {
     typealias ChangeHint = @MainActor @Sendable () -> Void
     typealias ObserveChanges = @MainActor (@escaping ChangeHint) -> () -> Void
 
-    @Published private(set) var allDisplaysAsleep = false
+    // A stopped monitor has no reading. Treating that as a wake event could
+    // start a quota request while its last subscriber is turning off.
+    @Published private var reading: Bool?
+    var activeReadings: AnyPublisher<Bool, Never> {
+        $reading.compactMap { $0 }.eraseToAnyPublisher()
+    }
+    var allDisplaysAsleep: Bool { reading ?? false }
     var onChange: ((Bool) -> Void)?
 
     private let readAllDisplaysAsleep: () -> Bool
@@ -52,17 +58,19 @@ final class DisplayPowerMonitor {
 
     func stop() {
         generation += 1
-        cancelObservation?()
+        let cancel = cancelObservation
         cancelObservation = nil
-        setAsleep(false)
+        cancel?()
+        setAsleep(nil)
     }
 
     isolated deinit { cancelObservation?() }
 
-    private func setAsleep(_ value: Bool) {
-        guard allDisplaysAsleep != value else { return }
-        allDisplaysAsleep = value
-        onChange?(value)
+    private func setAsleep(_ value: Bool?) {
+        guard reading != value else { return }
+        let previous = allDisplaysAsleep
+        reading = value
+        if previous != allDisplaysAsleep { onChange?(allDisplaysAsleep) }
     }
 
     static func readDisplaySleep(

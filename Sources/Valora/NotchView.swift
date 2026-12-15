@@ -37,8 +37,10 @@ struct NotchShape: Shape {
 /// Music activity, artwork flip, compact waveform/play control, title marquee
 /// and Quick Peek are retained.
 struct NotchView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var settings: RevivalSettings
+    let model: AppModel
+    let settings: RevivalSettings
+    @ObservedObject private var updates: PlaybackViewUpdates
+    private let volumeBinding: Binding<Bool>
     var compactOnly = false
     var geometryOverride: NotchGeometry? = nil
     /// False for passive screens: they keep compact content, but do not show
@@ -50,14 +52,28 @@ struct NotchView: View {
     var onActivate: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) var reducedMotion
     @State private var pageFlip = ExpandedPageFlip()
-    private var showsLockActivity: Bool { lockSurface ? model.lockIndicator.showsBadge : model.showsLockActivity }
+
+    init(model: AppModel, settings: RevivalSettings, compactOnly: Bool = false,
+         geometryOverride: NotchGeometry? = nil, allowsDynamic: Bool = true,
+         lockSurface: Bool = false, onActivate: (() -> Void)? = nil) {
+        self.model = model
+        self.settings = settings
+        self.updates = model.notchUpdates
+        self.volumeBinding = Binding(get: { model.showsOutputVolume }, set: { model.showsOutputVolume = $0 })
+        self.compactOnly = compactOnly
+        self.geometryOverride = geometryOverride
+        self.allowsDynamic = allowsDynamic
+        self.lockSurface = lockSurface
+        self.onActivate = onActivate
+    }
+    private var showsLockActivity: Bool { lockSurface ? model.lockScreen.indicator.showsBadge : model.showsLockActivity }
     private var usesLockGeometry: Bool {
-        lockSurface || (model.isSessionLocked && model.lockNotchMounted
-                        && model.lockIndicator.phase != .locking)
+        lockSurface || (model.lockScreen.isSessionLocked && model.lockScreen.notchMounted
+                        && model.lockScreen.indicator.phase != .locking)
     }
     private var geometry: NotchGeometry {
         if lockSurface, let geometryOverride { return geometryOverride }
-        if usesLockGeometry, let lockGeometry = model.lockNotchGeometry { return lockGeometry }
+        if usesLockGeometry, let lockGeometry = model.lockScreen.notchGeometry { return lockGeometry }
         return geometryOverride ?? model.notchGeometry
     }
     private var simulated: Bool {
@@ -80,28 +96,23 @@ struct NotchView: View {
         }
         return usesLockGeometry ? model.presentationSize(geometry: geometry, simulated: simulated) : model.visibleSize
     }
-    var width: CGFloat { localSize.width }
-    var height: CGFloat { localSize.height }
-    private var localContour: NotchContour {
-        if compactOnly || usesLockGeometry {
-            return .stationary(geometry:geometry, simulated:simulated,
-                expanded:expanded && !model.isLockNeutralGeometry,
-                expandedCorners:!compactOnly && model.presentation.usesExpandedCornerRadius && !model.isLockNeutralGeometry,
-                active:!model.isLockNeutralGeometry && (model.showsMusicActivity || showsLockActivity),
-                visibleHeight:localSize.height)
-        }
-        return model.contour
+    var surfaceLayout: NotchSurfaceLayout {
+        guard compactOnly || usesLockGeometry else { return model.visibleLayout }
+        let size = localSize
+        let contour = NotchContour.stationary(geometry:geometry, simulated:simulated,
+            expanded:expanded && !model.isLockNeutralGeometry,
+            expandedCorners:!compactOnly && model.presentation.usesExpandedCornerRadius && !model.isLockNeutralGeometry,
+            active:!model.isLockNeutralGeometry && (model.showsMusicActivity || showsLockActivity),
+            visibleHeight:size.height)
+        return NotchSurfaceLayout(size: size, contour: contour)
     }
-    var shape: NotchShape { NotchShape(topRadius:localContour.topRadius,bottomRadius:localContour.bottomRadius,style:localContour.style) }
     private var hasNotch: Bool { geometry.hasPhysicalNotch || simulated }
     private var nativeNotchSize: CGSize {
         let addition = !usesLockGeometry && !compactOnly && allowsDynamic ? model.inlineLyricsWidthAddition : 0
         return CGSize(width: geometry.compact.width + addition, height: geometry.compact.height)
     }
-    private var localHoverScale: CGSize { compactOnly ? CGSize(width:1,height:1) : model.hoverScale }
     private var showsExpandedMonitor: Bool { model.expandedShowsMonitor && !lockSurface }
-    private var expandedCanvasWidth: CGFloat { compactOnly ? width : model.expandedSize.width }
-    private var monitorCanvasHeight: CGFloat {
+    private func monitorCanvasHeight(_ height: CGFloat) -> CGFloat {
         // Use the full player outline, including its optional volume and lyrics rows.
         // During collapse the volume row is closed; keep the fading content at its expanded size.
         expanded ? height : model.expandedSize.height + model.expandedLyricsHeightAddition
@@ -109,17 +120,23 @@ struct NotchView: View {
     private var displayArtist: String { model.artist.replacingOccurrences(of:" - Topic",with:"").trimmingCharacters(in:.whitespacesAndNewlines) }
 
     var body: some View {
+        let layout = surfaceLayout
+        let size = layout.size
+        let shape = NotchShape(topRadius: layout.contour.topRadius, bottomRadius: layout.contour.bottomRadius,
+                               style: layout.contour.style)
+        let localHoverScale = compactOnly ? CGSize(width: 1, height: 1) : model.hoverScale
+        let expandedCanvasWidth = compactOnly ? size.width : model.expandedSize.width
         VStack(spacing:0) {
             ZStack(alignment:.top) {
                 shape.fill(.black)
                     .overlay {
                         if NotchWindowDiagnostic.shared.isEnabled {
-                            NotchLayoutProbe(phase: String(describing: model.lockIndicator.phase))
+                            NotchLayoutProbe(phase: String(describing: model.lockScreen.indicator.phase))
                         }
                     }
                 if !expanded {
                     VStack(spacing:0) {
-                        topStrip
+                        topStrip(width: size.width)
                             // Keep artwork/glyph proportions while the black
                             // cutout stretches more vertically on hover.
                             .scaleEffect(x:1,y:localHoverScale.width/localHoverScale.height)
@@ -127,7 +144,7 @@ struct NotchView: View {
                            model.showsCompactLyrics
                             || (!settings.musicPreferences.showLyrics && model.songPeek.visible) {
                             if model.showsCompactLyrics, model.notchSurfaceOnScreen, !lockSurface {
-                                DesktopLyricsRow(model:model, width:max(1, width-36),
+                                DesktopLyricsRow(model:model, width:max(1, size.width-36),
                                                  auditRole:compactOnly ? "desktop-passive" : "desktop-active")
                             } else {
                                 HStack(spacing:5) {
@@ -154,14 +171,14 @@ struct NotchView: View {
                             .transition(.opacity)
                     }
                 }
-                .frame(width:expandedCanvasWidth,height:height,alignment:.top)
+                .frame(width:expandedCanvasWidth,height:size.height,alignment:.top)
                 // The monitor overlays the sized canvas so it cannot change the player's layout proposal.
                 .overlay(alignment: .top) {
                     VStack(spacing: 0) {
                         if !compactOnly, model.presentation.retainsExpandedContent, showsExpandedMonitor {
                             IdleNotchMonitorView(quota: model.expandedQuotaSnapshot, device: model.expandedMonitorDevice,
                                                  topSafeInset: geometry.hasPhysicalNotch ? geometry.compact.height : 0)
-                                .frame(width: expandedCanvasWidth, height: monitorCanvasHeight)
+                                .frame(width: expandedCanvasWidth, height: monitorCanvasHeight(size.height))
                                 .onChange(of: model.canOpenExpandedMonitor) { _, _ in
                                     model.presenter.reconcileExpandedPage()
                                 }
@@ -177,7 +194,7 @@ struct NotchView: View {
                 .allowsHitTesting(model.presentation.acceptsExpandedInteraction && !pageFlip.isRunning)
                 .accessibilityHidden(!model.presentation.acceptsExpandedInteraction)
             }
-            .frame(width:width,height:height,alignment:.top)
+            .frame(width:size.width,height:size.height,alignment:.top)
             .clipShape(shape)
             .contentShape(shape)
             .contextMenu { settingsMenuItem }
@@ -185,10 +202,7 @@ struct NotchView: View {
             // The waveform has its own Button. Even on systems where the parent
             // tap is also recognized, this region must not expand the panel.
             .onTapGesture(coordinateSpace:.local) { point in
-                guard !model.isSessionLocked else { return }
-                guard !expanded else { return }
-                let wing = max(0,(width-nativeNotchSize.width)/2)
-                if model.showsCompactWaveform, point.x >= width-wing { return }
+                guard acceptsExpansionTap(x: point.x) else { return }
                 expand()
             }
             .accessibilityElement(children:.contain)
@@ -196,26 +210,27 @@ struct NotchView: View {
             .accessibilityAction(named:"收起刘海") { collapse() }
             .foregroundStyle(.white).colorScheme(.dark)
             Spacer(minLength:0)
-        }.padding(.top,localContour.topInset).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        }.padding(.top,layout.contour.topInset).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
             .onChange(of: model.presentation.generation) { _, _ in pageFlip.cancel() }
             .onChange(of: reducedMotion) { _, reduce in if reduce { pageFlip.cancel() } }
             .onDisappear { pageFlip.cancel() }
     }
 
-    @ViewBuilder private var topStrip: some View {
+    @ViewBuilder private func topStrip(width: CGFloat) -> some View {
+        let nativeNotchSize = self.nativeNotchSize
         HStack(spacing:0) {
             Group {
                 if showsLockActivity {
-                    LockActivityGlyph(unlocking: model.lockIndicator.phase == .unlocking)
+                    LockActivityGlyph(unlocking: model.lockScreen.indicator.phase == .unlocking)
                         .font(.system(size: 14, weight: .medium))
                         .transition(.opacity)
-                        .accessibilityLabel(model.lockIndicator.phase == .unlocking ? "屏幕已解锁" : "屏幕已锁定")
+                        .accessibilityLabel(model.lockScreen.indicator.phase == .unlocking ? "屏幕已解锁" : "屏幕已锁定")
                 } else if allowsDynamic, !expanded, !model.isLockStage,
-                          let device = model.connectionToast {
+                          let device = model.connection.toast {
                     ConnectionArrivalArtwork(device: device,
                         uses3D: settings.connectivityPreferences.uses3DModels,
                         notch: hasNotch)
-                        .id(model.connectionArrivalGeneration)
+                        .id(model.connection.arrivalGeneration)
                         .accessibilityLabel("\(device.name)，已连接")
                 } else if !expanded, model.showsMusicActivity {
                     HStack(spacing:0) {
@@ -247,7 +262,7 @@ struct NotchView: View {
                 if showsLockActivity {
                     Color.clear
                 } else if allowsDynamic, !expanded, !model.isLockStage,
-                          let device = model.connectionToast {
+                          let device = model.connection.toast {
                     if let battery = device.battery {
                         ConnectionBatteryRing(percent: battery, notch: hasNotch)
                             .accessibilityLabel("耳机电量 \(battery)%")
@@ -265,7 +280,7 @@ struct NotchView: View {
         VStack(spacing:8) {
             MusicPlayerContent(model:model,settings:settings,width:model.expandedSize.width,
                 compensatesForNotch:model.notchGeometry.hasPhysicalNotch,
-                active:model.presentation.acceptsExpandedInteraction,showsVolume:$model.showsOutputVolume,
+                active:model.presentation.acceptsExpandedInteraction,showsVolume:volumeBinding,
                 onShowMonitor: monitorButtonAction)
             if model.showsLyricsInExpanded {
                 if lockSurface {
@@ -291,8 +306,16 @@ struct NotchView: View {
             .keyboardShortcut(KeyEquivalent("q"), modifiers: .command)
     }
 
+    // Read live geometry for both the regular SwiftUI tap and the sensor fallback.
+    func acceptsExpansionTap(x: CGFloat) -> Bool {
+        guard !model.lockScreen.isSessionLocked, !expanded else { return false }
+        let width = localSize.width
+        let wing = max(0, (width - nativeNotchSize.width) / 2)
+        return !model.showsCompactWaveform || x < width - wing
+    }
+
     private func expand() {
-        guard !model.isSessionLocked else { return }
+        guard !model.lockScreen.isSessionLocked else { return }
         onActivate?()
         model.presenter.expand()
     }
@@ -303,11 +326,12 @@ struct NotchView: View {
     }
 
     private func openMonitor() {
-        guard !lockSurface, !model.isLockStage, !model.isSessionLocked,
+        guard !lockSurface, !model.isLockStage, !model.lockScreen.isSessionLocked,
               model.presentation.acceptsExpandedInteraction else { return }
         let generation = model.presentation.generation
         pageFlip.start(animated: !reducedMotion && !settings.musicPreferences.disableArtworkFlip) {
-            guard model.presentation.generation == generation, model.presentation.acceptsExpandedInteraction,
+            [weak model] in
+            guard let model, model.presentation.generation == generation, model.presentation.acceptsExpandedInteraction,
                   !model.expandedShowsMonitor else { return }
             model.presenter.openExpandedMonitor()
         }

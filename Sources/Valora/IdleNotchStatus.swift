@@ -3,7 +3,7 @@ import SwiftUI
 extension AppModel {
     var eligibleForIdleStatus: Bool {
         hasIdleStatusLocation && presentation.phase == .collapsed && compactMusicRetraction == nil && !showsMusicActivity
-            && connectionToast == nil && (settings.musicPreferences.showLyrics || !songPeek.visible)
+            && connection.toast == nil && (settings.musicPreferences.showLyrics || !songPeek.visible)
             && !screenHidden && notchSurfaceOnScreen && settings.showNotch
     }
 }

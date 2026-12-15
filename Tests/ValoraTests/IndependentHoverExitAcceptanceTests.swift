@@ -85,7 +85,7 @@ final class IndependentHoverExitAcceptanceTests: XCTestCase {
             coordinator.verificationUpdateVisibility()
             coordinator.verificationTrackMouse(at: inside)
             XCTAssertTrue(coordinator.verificationHoverExitTrackingActive)
-            model.isSessionLocked = true
+            model.lockScreen.isSessionLocked = true
             coordinator.verificationUpdateVisibility()
             XCTAssertFalse(coordinator.verificationHoverExitTrackingActive)
             XCTAssertTrue(coordinator.panel.ignoresMouseEvents)

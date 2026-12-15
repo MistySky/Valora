@@ -13,11 +13,10 @@ import Foundation
 enum CalendarAuthorizationRefresh {
     static func subscribe(_ permissions: AppPermissions,
                           onRefresh: @escaping @MainActor () -> Void) -> AnyCancellable {
-        permissions.$calendar.sink { _ in
-            // The sink runs in willSet. Enqueue after this publication commits.
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { onRefresh() }
-            }
+        // Keep the deferred delivery inside the subscription so cancellation
+        // also retires values waiting for the main queue.
+        permissions.$calendar.receive(on: DispatchQueue.main).sink { _ in
+            MainActor.assumeIsolated { onRefresh() }
         }
     }
 }

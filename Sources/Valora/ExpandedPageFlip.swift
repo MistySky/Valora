@@ -21,32 +21,36 @@ final class ExpandedPageFlip {
         }
         task = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(ArtworkFlipMetrics.outgoingDuration)) } catch { return }
-            guard let self, !Task.isCancelled else { return }
+            guard self != nil, !Task.isCancelled else { return }
             var midpoint = Transaction(animation: nil)
             midpoint.disablesAnimations = true
             withTransaction(midpoint) {
                 changePage()
-                self.brightness = 0.225
-                self.blur = 4.5
+                self?.brightness = 0.225
+                self?.blur = 4.5
             }
             // As on a song change, present one compressed frame of the new face first.
             do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard self != nil, !Task.isCancelled else { return }
             withAnimation(.spring(duration: ArtworkFlipMetrics.incomingDuration,
                                   bounce: ArtworkFlipMetrics.incomingBounce)) {
-                self.scale = 1
+                self?.scale = 1
             }
             withAnimation(.easeOut(duration: ArtworkFlipMetrics.effectDuration)
                 .delay(ArtworkFlipMetrics.effectDelay)) {
-                self.brightness = 0
-                self.blur = 0
+                self?.brightness = 0
+                self?.blur = 0
             }
             // The new face accepts its controls as soon as it unfolds. The
             // brief highlight continues to settle independently.
             do { try await Task.sleep(for: .seconds(ArtworkFlipMetrics.incomingDuration)) } catch { return }
-            self.isRunning = false
-            self.task = nil
+            guard !Task.isCancelled else { return }
+            self?.isRunning = false
+            self?.task = nil
         }
     }
+
+    deinit { task?.cancel() }
 
     func cancel() {
         guard isRunning else { return }

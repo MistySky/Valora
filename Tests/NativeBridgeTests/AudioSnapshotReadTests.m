@@ -75,10 +75,12 @@ int main(void) { @autoreleasepool {
     // Master volume: capability detection and value collection share one read.
     reset(); readable[0] = writable[0] = YES; levels[0] = 0.75;
     NSDictionary *d = ARAudioOutputSnapshot();
+    CHECK([d[@"deviceID"] unsignedIntValue] == 42 && [d[@"channels"] isEqual:@[@0]], "master listener address");
     CHECK(closeTo([d[@"volume"] doubleValue], 0.75), "master volume preserved");
     CHECK([d[@"canSetVolume"] boolValue] && reads[0] == 1 && reads[1] == 0, "master read once");
 
     reset(); d = ARAudioOutputSnapshot();
+    CHECK(([d[@"channels"] isEqual:@[@1, @2]]), "listen to each writable channel");
     CHECK(closeTo([d[@"volume"] doubleValue], 0.6), "stereo peak preserved");
     CHECK(reads[0] == 1 && reads[1] == 1 && reads[2] == 1, "each stereo channel read once");
 
@@ -87,6 +89,7 @@ int main(void) { @autoreleasepool {
     CHECK(closeTo([d[@"volume"] doubleValue], 0.6) && [d[@"canSetVolume"] boolValue], "master fallback preserved");
 
     reset(); writable[2] = NO; d = ARAudioOutputSnapshot();
+    CHECK([d[@"channels"] count] == 0, "no incomplete channel list for listeners");
     CHECK(![d[@"canSetVolume"] boolValue] && closeTo([d[@"volume"] doubleValue], 0), "partial unwritable channels fail closed");
     reset(); readable[2] = NO; d = ARAudioOutputSnapshot();
     CHECK(![d[@"canSetVolume"] boolValue] && closeTo([d[@"volume"] doubleValue], 0), "partial unreadable channels fail closed");
@@ -102,6 +105,7 @@ int main(void) { @autoreleasepool {
     // A new polling round / output device never reuses a cached prior value.
     reset(); (void)ARAudioOutputSnapshot(); fixtureDevice = 43; levels[2] = 0.9;
     d = ARAudioOutputSnapshot();
+    CHECK([d[@"deviceID"] unsignedIntValue] == 43, "new device ID for listeners");
     CHECK(closeTo([d[@"volume"] doubleValue], 0.9) && reads[2] == 2, "new snapshot reads fresh values");
 
     // Gesture write path must retain its separate validation and balance reads.

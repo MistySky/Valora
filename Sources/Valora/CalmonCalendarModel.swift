@@ -87,6 +87,22 @@ final class CalmonCalendarModel {
     private var calendar: Calendar
     private let provider: HolidayProvider
     private var holidayReadAllowed: Bool { Self.showChineseHolidays && readGate() }
+    private struct GridInputs: Equatable {
+        let month: Date
+        let today: Date
+        let calendar: Calendar
+        let timeZoneID: String
+        let showsHolidays: Bool
+        let holidayRevision: Int
+    }
+
+    @ObservationIgnored private var builtGrid: GridInputs?
+    private var gridInputs: GridInputs {
+        GridInputs(month: visibleMonth, today: today, calendar: calendar,
+                   timeZoneID: calendar.timeZone.identifier, showsHolidays: holidayReadAllowed,
+                   holidayRevision: provider.revision)
+    }
+
     private let now: () -> Date
     private let timeZoneProvider: () -> TimeZone
     private let readGate: () -> Bool
@@ -197,11 +213,40 @@ final class CalmonCalendarModel {
     func select(_ date: Date) {
         let start = calendar.startOfDay(for: date)
         selectedDate = start
-        if !calendar.isDate(start, equalTo: visibleMonth, toGranularity: .month) {
+        let sameMonth = calendar.isDate(start, equalTo: visibleMonth, toGranularity: .month)
+        if !sameMonth {
             visibleMonth = Self.monthStart(for: start, calendar: calendar)
         }
-        rebuild()
+        let inputs = gridInputs
+        if sameMonth, inputs == builtGrid {
+            updateSelection()
+            detail = makeDetail(chinese: Self.lunarCalendar(in: calendar.timeZone),
+                                showsHolidays: inputs.showsHolidays)
+        } else {
+            rebuild(inputs)
+        }
         refreshCalendarHolidays()
+        // A provider-side authorization check can invalidate the range during
+        // refresh without publishing a holiday-data callback.
+        if builtGrid?.holidayRevision != provider.revision { rebuild() }
+    }
+
+    private func updateSelection() {
+        // Grid dates can be off midnight across DST. Match civil days just
+        // as makeCell does, including a prior selection in an adjacent month.
+        let dayNumber = calendar.component(.day, from: selectedDate)
+        var updated = weeks
+        var changed = false
+        for row in updated.indices {
+            for column in updated[row].days.indices {
+                let cell = updated[row].days[column]
+                let selected = cell.dayNumber == dayNumber && calendar.isDate(cell.date, inSameDayAs: selectedDate)
+                guard cell.isSelected != selected else { continue }
+                updated[row].days[column].isSelected = selected
+                changed = true
+            }
+        }
+        if changed { weeks = updated }
     }
 
     func moveSelection(byDays days: Int) {
@@ -216,10 +261,14 @@ final class CalmonCalendarModel {
     // MARK: - Rebuild
 
     func rebuild() {
-        var display = calendar
+        rebuild(gridInputs)
+    }
+
+    private func rebuild(_ inputs: GridInputs) {
+        var display = inputs.calendar
         display.firstWeekday = Self.weekStartsOnMonday ? 2 : 1
 
-        let monthStart = Self.monthStart(for: visibleMonth, calendar: display)
+        let monthStart = Self.monthStart(for: inputs.month, calendar: display)
         let daysInMonth = display.range(of: .day, in: .month, for: monthStart)?.count ?? 30
         let weekdayOfFirst = display.component(.weekday, from: monthStart)
         let offset = (weekdayOfFirst - display.firstWeekday + 7) % 7
@@ -229,27 +278,31 @@ final class CalmonCalendarModel {
 
         // The grid and detail are built synchronously from the same settings
         // and time zone. Actual holiday reads still check their own gates.
-        let showsHolidays = holidayReadAllowed
+        let showsHolidays = inputs.showsHolidays
+        let holidays = provider.gridHolidays(for: inputs.calendar, enabled: showsHolidays)
         let chinese = Self.lunarCalendar(in: display.timeZone)
         var newWeeks: [Week] = []
+        newWeeks.reserveCapacity(weekCount)
         var cursor = gridStart
         for weekIndex in 0..<weekCount {
             var days: [DayCell] = []
+            days.reserveCapacity(7)
             for _ in 0..<7 {
                 days.append(makeCell(date: cursor, monthStart: monthStart, display: display,
-                                     chinese: chinese, showsHolidays: showsHolidays))
+                                     chinese: chinese, holidays: holidays))
                 guard let next = display.date(byAdding: .day, value: 1, to: cursor) else { break }
                 cursor = next
             }
             newWeeks.append(Week(id: "week-\(weekIndex)-\(days.first?.id ?? "")", days: days))
         }
+        builtGrid = inputs
         weeks = newWeeks
         detail = makeDetail(chinese: chinese, showsHolidays: showsHolidays)
         menuBarText = makeMenuBarText()
     }
 
     private func makeCell(date: Date, monthStart: Date, display: Calendar,
-                          chinese: Calendar, showsHolidays: Bool) -> DayCell {
+                          chinese: Calendar, holidays: HolidayProvider.GridHolidays) -> DayCell {
         let parts = display.dateComponents([.year, .month, .day, .weekday], from: date)
         let dayNumber = parts.day ?? 0
         let isCurrentMonth = display.isDate(date, equalTo: monthStart, toGranularity: .month)
@@ -260,9 +313,8 @@ final class CalmonCalendarModel {
         let isWeekend = weekday == 1 || weekday == 7
         let lunar = lunarDate(for: date, chinese: chinese)
 
-        let solarTerm = provider.solarTerm(on: date, calendar: display)
-        let marker = showsHolidays ? provider.marker(on: date) : nil
-        let festivalShort = showsHolidays ? provider.systemFestivals(on: date).first?.title : nil
+        let key = Self.key(parts)
+        let (solarTerm, marker, festivalShort) = provider.gridLabels(on: date, displayKey: key, holidays: holidays)
         let secondLine: String?
         if let festivalShort {
             secondLine = festivalShort
@@ -284,7 +336,7 @@ final class CalmonCalendarModel {
         if !isCurrentMonth { accessibility += "，邻月" }
 
         return DayCell(
-            id: Self.key(parts),
+            id: key,
             date: date,
             dayNumber: dayNumber,
             isCurrentMonth: isCurrentMonth,
@@ -304,10 +356,10 @@ final class CalmonCalendarModel {
     private func makeDetail(chinese: Calendar, showsHolidays: Bool) -> Detail {
         let lunar = lunarDate(for: selectedDate, chinese: chinese)
         let isoWeek = Self.isoWeekNumber(for: selectedDate, timeZone: calendar.timeZone)
-        let festivals = showsHolidays ? provider.detailFestivals(on: selectedDate).sorted {
+        let labels = showsHolidays ? provider.detailLabels(on: selectedDate) : nil
+        let festivals = labels?.festivals.sorted {
             $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        } : []
-        let marker = showsHolidays ? provider.marker(on: selectedDate) : nil
+        } ?? []
 
         var sourceNote: String?
         switch provider.sourceStatus {
@@ -328,7 +380,7 @@ final class CalmonCalendarModel {
             lunarSummary: lunarSummary,
             relative: relativeText(for: selectedDate),
             festivals: festivals,
-            marker: marker,
+            marker: labels?.marker,
             sourceNote: sourceNote
         )
     }
@@ -342,10 +394,8 @@ final class CalmonCalendarModel {
     // MARK: - Read-only panel formatting (no duplicated date logic)
 
     var selectedGregorianTitle: String {
-        let year = calendar.component(.year, from: selectedDate)
-        let month = calendar.component(.month, from: selectedDate)
-        let day = calendar.component(.day, from: selectedDate)
-        return "\(year)年\(month)月\(day)日"
+        let parts = calendar.dateComponents([.year, .month, .day], from: selectedDate)
+        return "\(parts.year ?? 0)年\(parts.month ?? 0)月\(parts.day ?? 0)日"
     }
 
     var selectedWeekdayText: String {
@@ -360,11 +410,10 @@ final class CalmonCalendarModel {
     var selectedLunarSummary: String { detail?.lunarSummary ?? "" }
 
     private func makeMenuBarText() -> String {
-        let month = calendar.component(.month, from: today)
-        let day = calendar.component(.day, from: today)
-        var text = "\(month)月\(day)日"
+        let parts = calendar.dateComponents([.month, .day, .weekday], from: today)
+        var text = "\(parts.month ?? 0)月\(parts.day ?? 0)日"
         if Self.showWeekday {
-            let index = calendar.component(.weekday, from: today) - 1
+            let index = (parts.weekday ?? 0) - 1
             text += " " + Self.weekdayShort[max(0, min(6, index))]
         }
         return text
@@ -411,7 +460,8 @@ final class CalmonCalendarModel {
     var isStartedForTest: Bool { started }
     var calendarYear: Int { calendar.component(.year, from: visibleMonth) }
     var monthTitle: String {
-        "\(calendar.component(.year, from: visibleMonth))年\(calendar.component(.month, from: visibleMonth))月"
+        let parts = calendar.dateComponents([.year, .month], from: visibleMonth)
+        return "\(parts.year ?? 0)年\(parts.month ?? 0)月"
     }
 
     func start() {
@@ -494,8 +544,12 @@ final class CalmonCalendarModel {
         } else {
             visibleMonth = Self.monthStart(for: visibleMonth, calendar: calendar)
         }
-        rebuild()
+        // Startup immediately follows the initial build with a wake check.
+        // Keep that check and the read gate even when no calendar input moved.
+        let inputs = gridInputs
+        if inputs != builtGrid || detail?.date != selectedDate { rebuild(inputs) }
         refreshCalendarHolidays()
+        if builtGrid?.holidayRevision != provider.revision { rebuild() }
     }
 
     private func handleTimeZoneChange() {
@@ -504,7 +558,7 @@ final class CalmonCalendarModel {
         handleDayChange()
     }
 
-    /// Wake is a fresh date-boundary/timezone rebuild, not a polling tick.
+    /// Wake checks the date boundary and time zone without polling.
     func handleWake() {
         handleTimeZoneChange()
     }

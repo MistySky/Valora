@@ -17,7 +17,8 @@ import ReferenceCore
 /// private WindowServer branch of 1.7.9.
 @MainActor
 final class ScreenStateMonitor {
-    private let screens: () -> [NSScreen]
+    typealias State = (fullscreen: Bool, missionControl: Bool)
+    private let sample: () -> State
     private var timer: Timer?
     private var cancelNotifications: (() -> Void)?
     private var suppressUntil = Date()
@@ -46,13 +47,14 @@ final class ScreenStateMonitor {
         return spaces.map { type(connection, $0.uint64Value) }
     }
 
-    init(screens: @escaping () -> [NSScreen]) {
-        self.screens = screens
+    init(sample: @escaping () -> State) {
+        self.sample = sample
     }
 
-    func start() {
+    func start(application: NotificationCenter = .default,
+               workspace: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         stop()
-        cancelNotifications = Self.observeNotifications { [weak self] name in
+        cancelNotifications = Self.observeNotifications(application: application, workspace: workspace) { [weak self] name in
             guard let self else { return }
             if name == NSWorkspace.didWakeNotification {
                 // ScreenManager.hasRecentlySleptOrWoke: suppress false positives
@@ -99,34 +101,49 @@ final class ScreenStateMonitor {
 
     func refresh() {
         guard Date() >= suppressUntil else { return }
-        let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-        let selected = screens()
-        let screenList = selected.isEmpty ? Array(NSScreen.screens.prefix(1)) : selected
-        let displayBounds = screenList.compactMap { screen -> CGRect? in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            return CGDisplayBounds(number.uint32Value)
-        }
-        let state = Self.evaluate(windows: windows, displays: displayBounds,
-                                  ourPID: Int(ProcessInfo.processInfo.processIdentifier),
-                                  processIdentifier: { bundle in
-            NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first.map { Int($0.processIdentifier) }
-        }, spaceTypes: Self.spaceTypes(for:))
+        let state = sample()
         if state.fullscreen != isFullscreen || state.missionControl != isMissionControl {
             isFullscreen = state.fullscreen; isMissionControl = state.missionControl
             onStateChange?()
         }
     }
 
-    static func evaluate(windows: [[String: Any]], displays: [CGRect], ourPID: Int,
-                         processIdentifier: (String) -> Int?, spaceTypes: (Int) -> [Int32])
-        -> (fullscreen: Bool, missionControl: Bool) {
+    static func monitoredScreens<Screen>(_ selection: String, in screens: [Screen],
+                                          describe: (Screen) -> DisplayDescriptor) -> [Screen] {
+        // This monitor falls back to the first screen even when none is active.
+        // With one screen every preference and the fallback choose the same one.
+        guard screens.count > 1 else { return screens }
+        let selected = SettingsDisplayCatalog.selectedScreens(selection, in: screens, describe: describe)
+        return selected.isEmpty ? Array(screens.prefix(1)) : selected
+    }
+
+    static func currentState(selection: String) -> State {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) else { return (false, false) }
+        let screenList = monitoredScreens(selection, in: NSScreen.screens, describe: DisplayDescriptor.init(screen:))
+        let displayBounds = screenList.compactMap { screen -> CGRect? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            return CGDisplayBounds(number.uint32Value)
+        }
+        // Keep the WindowServer collection in Foundation. Only bridge individual
+        // fields for layers that can affect one of the two detectors.
+        return evaluate(windows: windows as NSArray, displays: displayBounds,
+                        ourPID: Int(ProcessInfo.processInfo.processIdentifier),
+                        processIdentifier: { bundle in
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first.map { Int($0.processIdentifier) }
+        }, spaceTypes: Self.spaceTypes(for:))
+    }
+
+    static func evaluate<Windows: Sequence>(windows: Windows, displays: [CGRect], ourPID: Int,
+                                            processIdentifier: (String) -> Int?, spaceTypes: (Int) -> [Int32]) -> State {
+        guard !displays.isEmpty else { return (false, false) }
         // These lookups can synchronously contact Launch Services. Resolve each
         // at most once in this snapshot, including a missing process after relaunch.
         lazy var dockPID = processIdentifier("com.apple.dock")
         lazy var windowManagerPID = processIdentifier("com.apple.WindowManager")
 
-        func bounds(_ window: [String: Any]) -> CGRect? {
-            guard let dictionary = window[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        func bounds(_ window: NSDictionary) -> CGRect? {
+            guard let dictionary = window[kCGWindowBounds] as? NSDictionary else { return nil }
             return CGRect(dictionaryRepresentation: dictionary as CFDictionary)
         }
         func matchesDisplaySize(_ rect: CGRect) -> Bool {
@@ -135,29 +152,30 @@ final class ScreenStateMonitor {
             }
         }
 
-        let fullscreen = windows.contains { window in
-            guard (window[kCGWindowLayer as String] as? Int ?? 0) == 0,
-                  let pid = window[kCGWindowOwnerPID as String] as? Int,
-                  let number = window[kCGWindowNumber as String] as? Int,
-                  let rect = bounds(window) else { return false }
-            if pid == ourPID { return false }
-            let owner = window[kCGWindowOwnerName as String] as? String ?? ""
-            if owner == "Window Server" || owner == "WindowManager" { return false }
-            let intersects = displays.contains { display in
-                let intersection = rect.intersection(display)
-                return !intersection.isNull && intersection.width >= display.width * 0.9 && intersection.height >= display.height * 0.8
+        var fullscreen = false
+        var missionControl = false
+        for case let window as NSDictionary in windows {
+            let layer = window[kCGWindowLayer] as? Int ?? 0
+            if layer == 0 && !fullscreen {
+                guard let pid = window[kCGWindowOwnerPID] as? Int, pid != ourPID,
+                      let number = window[kCGWindowNumber] as? Int else { continue }
+                let owner = window[kCGWindowOwnerName] as? String ?? ""
+                guard owner != "Window Server", owner != "WindowManager", let rect = bounds(window) else { continue }
+                let intersects = displays.contains { display in
+                    let intersection = rect.intersection(display)
+                    return !intersection.isNull && intersection.width >= display.width * 0.9 && intersection.height >= display.height * 0.8
+                }
+                guard intersects else { continue }
+                let types = spaceTypes(number)
+                // Fallback if SkyLight changes: an exactly display-sized window.
+                guard types.contains(4) || (types.isEmpty && matchesDisplaySize(rect)) else { continue }
+                fullscreen = pid != dockPID && pid != windowManagerPID
+            } else if layer >= 10 && !missionControl {
+                guard let pid = window[kCGWindowOwnerPID] as? Int,
+                      let rect = bounds(window), matchesDisplaySize(rect) else { continue }
+                missionControl = pid == windowManagerPID
             }
-            guard intersects else { return false }
-            let types = spaceTypes(number)
-            // Fallback if SkyLight changes: an exactly display-sized window.
-            guard types.contains(4) || (types.isEmpty && matchesDisplaySize(rect)) else { return false }
-            return pid != dockPID && pid != windowManagerPID
-        }
-        let missionControl = windows.contains { window in
-            guard (window[kCGWindowLayer as String] as? Int ?? 0) >= 10,
-                  let pid = window[kCGWindowOwnerPID as String] as? Int,
-                  let rect = bounds(window), matchesDisplaySize(rect) else { return false }
-            return pid == windowManagerPID
+            if fullscreen && missionControl { break }
         }
         return (fullscreen, missionControl)
     }

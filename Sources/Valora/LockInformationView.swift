@@ -10,11 +10,17 @@ import SwiftUI
 /// 473 px vs 383 px for the same 345pt card). Our 13pt therefore read about a
 /// quarter smaller on screen; 16pt matches the original's weight.
 struct LockInformationView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var coordinator: LockMusicCoordinator
+    private weak var coordinator: LockMusicCoordinator?
+    @ObservedObject private var updates: PlaybackViewUpdates
+
+    init(coordinator: LockMusicCoordinator) {
+        self.coordinator = coordinator
+        self.updates = coordinator.informationUpdates
+    }
+
     var body: some View {
         HStack(spacing: 7) {
-            if let device = coordinator.informationAirPods {
+            if let device = coordinator?.informationAirPods {
                 Image(systemName: device.symbol)
                     .font(.system(size: 17, weight: .medium))
                 Text(device.battery.map { "\($0)%" } ?? "电量暂不可用")

@@ -13,34 +13,38 @@ final class ArtworkTransitionController: ObservableObject {
     @Published private(set) var image: NSImage?
     @Published private(set) var progress = 0.0
     @Published private(set) var effectProgress = 0.0
-    private var frames: [String:NSImage] = [:]
+    // The displayed image already owns the current frame. Keep just the
+    // pending face and the newest request behind it, never a history of IDs.
+    private var targetImage: NSImage?
+    private var queuedImage: NSImage?
     private var task: Task<Void,Never>?
     func update(image next: NSImage?, identity: String, animated: Bool) {
-        if let next, !identity.isEmpty { frames[identity] = next }
         var candidate = state
         let missing = next == nil || identity.isEmpty
         let nextIdentity = missing
             ? (animated && state.current != nil ? Self.placeholderIdentity : nil)
             : identity
         candidate.set(nextIdentity, animated: animated && !missing)
-        guard candidate != state else { return }
-        let changedGeneration = candidate.generation != state.generation
-        state = candidate
-        if changedGeneration {
-            task?.cancel(); task = nil
-            if state.phase == .idle {
-                withoutAnimation { image = state.current.flatMap { frames[$0] }; progress = 0; effectProgress = 0 }
-            } else { runTransition() }
+        if candidate.generation == state.generation {
+            if candidate.phase == .outgoing, candidate.target == identity { targetImage = next }
+            queuedImage = candidate.queued == nil ? nil : next
+            if candidate != state { state = candidate }
+            return
         }
-        pruneFrames()
+        task?.cancel(); task = nil
+        queuedImage = nil
+        state = candidate
+        if state.phase == .idle {
+            targetImage = nil
+            withoutAnimation { image = missing ? nil : next; progress = 0; effectProgress = 0 }
+        } else {
+            targetImage = next
+            runTransition()
+        }
     }
     private func withoutAnimation(_ body: () -> Void) {
         var transaction = Transaction(); transaction.disablesAnimations = true
         withTransaction(transaction,body)
-    }
-    private func pruneFrames() {
-        let ids = Set([state.current,state.target,state.queued].compactMap { $0 })
-        frames = frames.filter { ids.contains($0.key) }
     }
     private func runTransition() {
         let token = state.generation
@@ -48,26 +52,43 @@ final class ArtworkTransitionController: ObservableObject {
         withAnimation(.easeIn(duration:ArtworkFlipMetrics.outgoingDuration)) { progress = 1; effectProgress = 1 }
         task = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds:150_000_000) } catch { return }
-            guard let self, !Task.isCancelled, self.state.generation == token else { return }
-            self.withoutAnimation {
-                self.state.finishOutgoing(token)
-                self.image = self.state.current.flatMap { self.frames[$0] }
-                self.progress = 0; self.effectProgress = 0
-            }
+            guard !Task.isCancelled, self?.state.generation == token else { return }
+            self?.swapFace(token)
             // Allow the incoming frame's compressed pose to reach SwiftUI first.
             do { try await Task.sleep(nanoseconds:16_000_000) } catch { return }
-            guard !Task.isCancelled, self.state.generation == token else { return }
-            withAnimation(.spring(duration:ArtworkFlipMetrics.incomingDuration,bounce:ArtworkFlipMetrics.incomingBounce)) { self.progress = 1 }
-            withAnimation(.easeOut(duration:ArtworkFlipMetrics.effectDuration).delay(ArtworkFlipMetrics.effectDelay)) { self.effectProgress = 1 }
+            guard !Task.isCancelled, self?.state.generation == token else { return }
+            self?.animateIncoming()
             do { try await Task.sleep(nanoseconds:650_000_000) } catch { return }
-            guard !Task.isCancelled, self.state.generation == token else { return }
+            guard let self, !Task.isCancelled, self.state.generation == token else { return }
             self.withoutAnimation { self.state.finishIncoming(token) }
-            if self.state.phase == .outgoing { self.runTransition() }
-            else { self.withoutAnimation { self.progress = 0; self.effectProgress = 0 } }
-            self.pruneFrames()
+            self.task = nil
+            if self.state.phase == .outgoing {
+                self.targetImage = self.queuedImage
+                self.queuedImage = nil
+                self.runTransition()
+            } else {
+                self.queuedImage = nil
+                self.withoutAnimation { self.progress = 0; self.effectProgress = 0 }
+            }
         }
     }
-    func stop() { task?.cancel(); task = nil; frames.removeAll(); state = ArtworkTransitionState(); image = nil }
+    private func swapFace(_ token: UInt64) {
+        withoutAnimation {
+            state.finishOutgoing(token)
+            image = targetImage
+            targetImage = nil
+            progress = 0; effectProgress = 0
+        }
+    }
+    private func animateIncoming() {
+        withAnimation(.spring(duration:ArtworkFlipMetrics.incomingDuration,bounce:ArtworkFlipMetrics.incomingBounce)) { progress = 1 }
+        withAnimation(.easeOut(duration:ArtworkFlipMetrics.effectDuration).delay(ArtworkFlipMetrics.effectDelay)) { effectProgress = 1 }
+    }
+    func stop() {
+        task?.cancel(); task = nil
+        targetImage = nil; queuedImage = nil
+        state = ArtworkTransitionState(); image = nil
+    }
     deinit { task?.cancel() }
 }
 

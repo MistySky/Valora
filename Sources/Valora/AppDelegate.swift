@@ -1,18 +1,19 @@
 import AppKit
 import SwiftUI
 import Combine
-import CoreImage
-import NativeBridge
 import ReferenceCore
 import OSLog
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let arguments: [String]
+    private enum Phase { case initial, running, terminated }
+    private var phase = Phase.initial
     let runtimeDefaults: UserDefaults
     let runtimeSuiteName: String
     let startupMode: AppRuntimeDefaults.StartupMode
     let settings: RevivalSettings
-    private var modelWasLoaded = false
+    private(set) var modelWasLoaded = false
     lazy var model: AppModel = {
         let model = AppModel(settings: settings)
         model.openMediaSourceAction = { bundleIdentifier in
@@ -41,41 +42,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusMenu: NSMenu?
     private var bluetoothAuthorizationRequester: BluetoothAuthorizationRequester?
     private var menuBarModules: MenuBarModuleController?
-    /// Desktop quota demand follows the selected notch through its lifecycle.
-    private var codexBinding: AnyCancellable?
-    private var coordinator: WindowCoordinator!
-    private var lockMusic: LockMusicCoordinator?
-    private var displayPower: DisplayPowerMonitor?
+    private var coordinator: WindowCoordinator?
+    private var services: DesktopServices?
+    private var diagnosticTask: Task<Void, Never>?
     #if VALORA_DEVELOPMENT
-    private var lockCardPreview: LockCardPreviewController?
+    var lockCardPreview: LockCardPreviewController?
     #endif
     private var settingsWindow: NSWindow?
     private let settingsNavigation = SettingsNavigation()
     lazy var settingsDraft = SettingsDraft(defaults: runtimeDefaults)
     private var subscriptions = Set<AnyCancellable>()
-    private lazy var appPermissions = AppPermissions(
-        bluetoothRequest: { [weak self] in self?.requestBluetoothAuthorization() },
-        openBluetoothSettings: { AppPermissions.openBluetoothPrivacySettings() },
-        loginRegister: { completion in
-            do {
-                try LoginItem.set(true)
-                completion(AppPermissions.loginAccess(from: LoginItem.status))
-            } catch {
-                completion(.unknown)
-            }
-        },
-        loginUnregister: { completion in
-            do {
-                try LoginItem.set(false)
-                completion(AppPermissions.loginAccess(from: LoginItem.status))
-            } catch {
-                completion(.unknown)
-            }
-        },
-        openLoginSettings: { AppPermissions.openLoginItemSettings() },
-        openCalendarSettings: { AppPermissions.openCalendarPrivacySettings() })
+    private(set) lazy var appPermissions: AppPermissions = {
+        #if VALORA_DEVELOPMENT
+        if startupMode != .production { return .preview() }
+        #endif
+        return AppPermissions(
+            bluetoothRequest: { [weak self] in self?.requestBluetoothAuthorization() },
+            openBluetoothSettings: { AppPermissions.openBluetoothPrivacySettings() },
+            loginRegister: { completion in
+                do {
+                    try LoginItem.set(true)
+                    completion(AppPermissions.loginAccess(from: LoginItem.status))
+                } catch {
+                    completion(.unknown)
+                }
+            },
+            loginUnregister: { completion in
+                do {
+                    try LoginItem.set(false)
+                    completion(AppPermissions.loginAccess(from: LoginItem.status))
+                } catch {
+                    completion(.unknown)
+                }
+            },
+            openLoginSettings: { AppPermissions.openLoginItemSettings() },
+            openCalendarSettings: { AppPermissions.openCalendarPrivacySettings() })
+    }()
 
     init(arguments: [String] = CommandLine.arguments) {
+        self.arguments = arguments
         let resolved = AppRuntimeDefaults.resolve(arguments: arguments)
         runtimeDefaults = resolved.defaults
         runtimeSuiteName = resolved.suiteName
@@ -85,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard phase == .initial else { return }
+        phase = .running
         #if !VALORA_DEVELOPMENT
         // Defence in depth: main.swift rejects development-only flags before
         // AppKit starts. If a future entry point bypasses that gate, fail here
@@ -101,433 +108,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.showSettingsAction = { [weak self] in self?.showSettings() }
         model.quitAction = { [weak self] in self?.quit() }
 
-        #if VALORA_DEVELOPMENT
-        // Standalone development extras are not a valid launch on their own:
-        // reject them before any controller is constructed or started, so they
-        // can never silently fall through to a live production startup.
-        if let flag = LaunchPolicy.developmentStartupRejection(startupMode) {
-            fputs("Valora: \(flag) cannot run standalone; it only modifies --preview-music, which already starts the isolated synthetic preview. No media, audio, Bluetooth or calendar service was started.\n", stderr)
-            exit(2)
-        }
-        if startupMode == .verifyCalendarParity {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-calendar-parity",
-                                                        arguments: CommandLine.arguments) else {
-                fputs("--verify-calendar-parity requires an output directory\n", stderr)
-                NSApp.terminate(nil); return
-            }
-            CalendarParityVerification.run(output: output)
+        guard startupMode == .production else {
+            #if VALORA_DEVELOPMENT
+            launchDevelopment()
+            #endif
             return
         }
-        if startupMode == .previewMenuBarModules {
-            // Isolated preview uses the calendar fixture and system summary.
-            setupMenu()
-            return
-        }
-        if startupMode == .auditMenuBarMemory {
-            guard let output = AppRuntimeDefaults.value(after: "--audit-menubar-memory",
-                                                        arguments: CommandLine.arguments) else {
-                fputs("--audit-menubar-memory requires an output directory\n", stderr)
-                NSApp.terminate(nil); return
-            }
-            MenuBarMemoryAudit.run(output: output)
-            return
-        }
-        if startupMode == .auditCalendarFixedWindow {
-            guard let output = AppRuntimeDefaults.value(after: "--audit-calendar-fixed-window",
-                                                        arguments: CommandLine.arguments) else {
-                fputs("--audit-calendar-fixed-window requires an output directory\n", stderr)
-                NSApp.terminate(nil); return
-            }
-            CalendarFixedWindowAudit.run(output: output)
-            return
-        }
-        if startupMode == .auditCalendarPopover || startupMode == .auditCalendarPopoverFixed {
-            let fixed = startupMode == .auditCalendarPopoverFixed
-            let flag = fixed ? "--audit-calendar-popover-fixed" : "--audit-calendar-popover"
-            guard let output = AppRuntimeDefaults.value(after: flag,
-                                                        arguments: CommandLine.arguments) else {
-                fputs("\(flag) requires an output directory\n", stderr)
-                NSApp.terminate(nil); return
-            }
-            CalendarPopoverAudit.run(output: output, fixedDisplay: fixed)
-            return
-        }
+        startProduction()
+    }
 
-        #endif
+    /// Shared construction has no side effects. Only a production session
+    /// starts the real listeners, timers and quota provider.
+    @discardableResult
+    func constructControllers() -> DesktopControllers {
+        DesktopControllers(model: model, media: MediaController(model),
+            audio: AudioOutputController(model),
+            bluetooth: ConnectivityController(model, authorizationGate: {
+                AppPermissions.currentBluetooth == .authorized
+            }))
+    }
 
-        // Construct the controllers for every mode; only production starts them.
-        // This block is shared: release builds need the same live controllers.
-        model.media = MediaController(model)
-        model.audio = AudioOutputController(model)
-        model.bluetooth = ConnectivityController(model, authorizationGate: {
-            AppPermissions.currentBluetooth == .authorized
-        })
-        #if VALORA_DEVELOPMENT
-        // Guard the launch path itself: these must never be gated again.
-        assert(model.media != nil && model.audio != nil && model.bluetooth != nil,
-               "shared launch controllers must be constructed outside every development region")
+    func startCoordinator(_ coordinator: WindowCoordinator, trackPointer: Bool) {
+        self.coordinator = coordinator
+        coordinator.start(trackPointer: trackPointer)
+    }
 
-        // Isolated desktop preview of the lock card: the controllers exist but
-        // are never started, so no media, audio polling, Bluetooth or calendar
-        // service runs. The fixture keeps the card readable without a player.
-        if startupMode == .lockCardPreview {
-            model.previewMode = true
-            model.title = "锁屏音乐卡预览"
-            model.artist = "材质与布局检查 · 非真实播放"
-            model.album = "开发预览"
-            model.source = "预览"
-            model.playing = true
-            model.duration = 236
-            model.elapsed = 74
-            let art = NSImage(size: NSSize(width: 64, height: 64))
-            art.lockFocus()
-            NSColor(calibratedRed: 0.16, green: 0.42, blue: 0.62, alpha: 1).setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 64, height: 64)).fill()
-            NSColor(calibratedRed: 0.86, green: 0.55, blue: 0.28, alpha: 1).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 10, y: 10, width: 44, height: 44)).fill()
-            art.unlockFocus()
-            model.artwork = art
-            lockCardPreview = LockCardPreviewController(model)
-            lockCardPreview?.setVisible(true)
-            return
-        }
-        #endif
-
-        #if VALORA_DEVELOPMENT
-        if startupMode == .verifyMenuBar {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-menubar", arguments: CommandLine.arguments) else {
-                fputs("--verify-menubar requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            setupMenu()
-            guard let statusItem else {
-                fputs("--verify-menubar requires the application status item\n", stderr)
-                NSApp.terminate(nil); return
-            }
-            MenuBarIconVerification.run(statusItem: statusItem, output: output)
-            return
-        }
-
-        if startupMode == .verifySettings {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-settings", arguments: CommandLine.arguments) else {
-                fputs("--verify-settings requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            SettingsVerification.run(model: model, output: output)
-            return
-        }
-        if startupMode == .previewSettings {
-            showSettings(); return
-        }
-
-        if startupMode == .verifySystemMedia {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-system-media", arguments: CommandLine.arguments) else {
-                fputs("--verify-system-media requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            SystemMediaVerification.run(output: output)
-            return
-        }
-
-        if startupMode == .verifyMultiDisplay {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-multidisplay", arguments: CommandLine.arguments) else {
-                fputs("--verify-multidisplay requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            settingsDraft.binding("showOnDisplay", "Main display").wrappedValue = "All displays"
-            settings.reloadPreferences()
-            settings.showNotch = true
-            settings.forceSimulatedNotch = false
-            settings.hoverEnabled = false
-            settings.autoCollapse = false
-            model.title = "多屏音乐面板预览"
-            model.artist = "活动屏与被动屏独立呈现"
-            model.source = "系统"
-            model.playing = true
-            model.duration = 236
-            model.elapsed = 74
-            let builtIn = DisplayDescriptor(id: "builtin", name: "Built-in display",
-                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), safeAreaTop: 32,
-                auxiliaryLeftWidth: 771.5, auxiliaryRightWidth: 771.5, menuBarHeight: 32, isBuiltIn: true)
-            let external = DisplayDescriptor(id: "external", name: "External display",
-                frame: CGRect(x: -1920, y: -200, width: 1920, height: 1080), safeAreaTop: 0,
-                auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
-            coordinator = WindowCoordinator(model, displayProvider: { [builtIn, external] })
-            coordinator.start(trackPointer: false)
-            MultiDisplayVerification.run(model: model, coordinator: coordinator, output: output)
-            return
-        }
-
-        if startupMode == .verifyLyrics {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-lyrics", arguments: CommandLine.arguments) else {
-                fputs("--verify-lyrics requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            settingsDraft.binding("showOnDisplay", "Main display").wrappedValue = "All displays"
-            settingsDraft.binding("showLyrics", false).wrappedValue = true
-            settings.reloadPreferences()
-            settings.showNotch = true
-            settings.forceSimulatedNotch = true
-            settings.hoverEnabled = false
-            settings.autoCollapse = false
-            settings.nowPlayingEnabled = true
-            settings.hideWhenIdle = false
-            model.playing = true
-            model.elapsed = 1
-            model.title = "晴天"
-            model.artist = "周杰伦"
-            model.album = "叶惠美"
-            model.duration = 269
-            model.source = "预览"
-            let art = NSImage(size: NSSize(width: 64, height: 64))
-            art.lockFocus()
-            NSColor(calibratedRed: 0.16, green: 0.62, blue: 0.55, alpha: 1).setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 64, height: 64)).fill()
-            NSColor(calibratedRed: 0.86, green: 0.48, blue: 0.22, alpha: 1).setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 32, height: 64)).fill()
-            art.unlockFocus()
-            model.artwork = art
-            let lines = [
-                LyricLine(start: 1, text: "短句歌词", words: [
-                    LyricWord(text: "短句", start: 1, duration: 0.5),
-                    LyricWord(text: "歌词", start: 1.5, duration: 0.5)
-                ]),
-                LyricLine(start: 5, text: "这是一句很长的歌词，需要在紧凑区域中慢速从左向右跟随当前字，同时保持当前唱到的部分可见", words: [
-                    LyricWord(text: "这是一句很长的歌词，", start: 5, duration: 0.5),
-                    LyricWord(text: "需要在紧凑区域中", start: 5.5, duration: 0.5),
-                    LyricWord(text: "慢速从左向右跟随当前字，", start: 6.0, duration: 0.5),
-                    LyricWord(text: "同时保持当前唱到的部分可见", start: 6.5, duration: 0.4)
-                ]),
-                LyricLine(start: 7, text: ""),
-                LyricLine(start: 9, text: "第二句", words: [
-                    LyricWord(text: "第二句", start: 9, duration: 1)
-                ]),
-                LyricLine(start: 12, text: "这是一句没有逐字时间的长歌词，只有LRC整行时间，需要按行时间平滑滚动显示后半句，不能平均分字伪造成逐字同步"),
-                LyricLine(start: 20, text: "第三句")
-            ]
-            model.lyricsController = LyricsController(model: model,
-                provider: StaticLyricsProvider(result: .timed(LyricTimeline(lines: lines))))
-            let builtIn = DisplayDescriptor(id: "builtin", name: "Built-in display",
-                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), safeAreaTop: 32,
-                auxiliaryLeftWidth: 771.5, auxiliaryRightWidth: 771.5, menuBarHeight: 32, isBuiltIn: true)
-            let external = DisplayDescriptor(id: "external", name: "External display",
-                frame: CGRect(x: -1920, y: -200, width: 1920, height: 1080), safeAreaTop: 0,
-                auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
-            coordinator = WindowCoordinator(model, displayProvider: { [builtIn, external] })
-            coordinator.start(trackPointer: false)
-            model.lyricsController?.start()
-            LyricsVerification.run(model: model, coordinator: coordinator, output: output)
-            return
-        }
-
-        if startupMode == .auditFluidity {
-            guard let output = AppRuntimeDefaults.value(after: "--audit-fluidity", arguments: CommandLine.arguments) else {
-                fputs("--audit-fluidity requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            settingsDraft.binding("showOnDisplay", "Main display").wrappedValue = "All displays"
-            settingsDraft.binding("showLyrics", false).wrappedValue = true
-            settings.reloadPreferences()
-            settings.showNotch = true
-            settings.forceSimulatedNotch = true
-            settings.hoverEnabled = false
-            settings.autoCollapse = false
-            settings.nowPlayingEnabled = true
-            settings.hideWhenIdle = false
-            model.playing = true
-            model.elapsed = 0.5
-            model.title = "audit-track"
-            model.artist = "audit-artist"
-            model.album = "audit-album"
-            model.duration = 120
-            model.source = "预览"
-            let provider = AuditLyricsProvider(result: .wordTimed(FluidityFixtures.timeline()))
-            model.lyricsController = LyricsController(model: model, provider: provider)
-            let builtIn = DisplayDescriptor(id: "builtin", name: "Built-in display",
-                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), safeAreaTop: 32,
-                auxiliaryLeftWidth: 771.5, auxiliaryRightWidth: 771.5, menuBarHeight: 32, isBuiltIn: true)
-            let external = DisplayDescriptor(id: "external", name: "External display",
-                frame: CGRect(x: -1920, y: -200, width: 1920, height: 1080), safeAreaTop: 0,
-                auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
-            coordinator = WindowCoordinator(model, displayProvider: { [builtIn, external] })
-            coordinator.start(trackPointer: false)
-            model.lyricsController?.start()
-            FluidityAudit.run(model: model, coordinator: coordinator, provider: provider,
-                              settings: settings, defaults: runtimeDefaults, output: output)
-            return
-        }
-
-        if startupMode == .auditResources {
-            let auditFlag = CommandLine.arguments.contains("--audit-resources-short")
-                ? "--audit-resources-short" : "--audit-resources"
-            guard let output = AppRuntimeDefaults.value(after: auditFlag, arguments: CommandLine.arguments) else {
-                fputs("\(auditFlag) requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            settingsDraft.binding("showOnDisplay", "Main display").wrappedValue = "Main display"
-            settingsDraft.binding("showLyrics", false).wrappedValue = true
-            settings.reloadPreferences()
-            settings.showNotch = true
-            settings.forceSimulatedNotch = false
-            settings.hoverEnabled = false
-            settings.autoCollapse = false
-            settings.nowPlayingEnabled = false
-            settings.hideWhenIdle = false
-            model.playing = false
-            model.elapsed = 0
-            model.title = "baseline-A"
-            model.artist = "baseline-artist"
-            model.album = "baseline-album"
-            model.duration = 240
-            model.source = "预览"
-            model.lyricsController = LyricsController(
-                model: model,
-                provider: AuditLyricsProvider(result: .wordTimed(FluidityFixtures.timeline())))
-            coordinator = WindowCoordinator(model)
-            coordinator.start(trackPointer: false)
-            model.lyricsController?.start()
-            ResourceBaselineAudit.run(model: model, coordinator: coordinator,
-                                      settings: settings, defaults: runtimeDefaults,
-                                      output: output,
-                                      short: CommandLine.arguments.contains("--audit-resources-short"))
-            return
-        }
-
-        if startupMode == .verifyConnectivity {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-connectivity", arguments: CommandLine.arguments) else {
-                fputs("--verify-connectivity requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            settingsDraft.binding("showOnDisplay", "Main display").wrappedValue = "All displays"
-            settingsDraft.binding("showLyrics", false).wrappedValue = true
-            settings.reloadPreferences()
-            settings.showNotch = true
-            settings.forceSimulatedNotch = true
-            settings.hoverEnabled = false
-            settings.autoCollapse = false
-            settings.nowPlayingEnabled = true
-            settings.hideWhenIdle = false
-            settings.bluetoothEnabled = true
-            model.playing = true
-            model.elapsed = 0.5
-            model.title = "晴天"
-            model.artist = "周杰伦"
-            model.album = "叶惠美"
-            model.duration = 269
-            model.source = "预览"
-            let art = NSImage(size: NSSize(width: 64, height: 64))
-            art.lockFocus()
-            NSColor(calibratedRed: 0.16, green: 0.62, blue: 0.55, alpha: 1).setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 64, height: 64)).fill()
-            NSColor(calibratedRed: 0.86, green: 0.48, blue: 0.22, alpha: 1).setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 32, height: 64)).fill()
-            art.unlockFocus()
-            model.artwork = art
-            model.lyrics = LyricsDisplayState(status: .ready,
-                timeline: LyricTimeline(lines: [
-                    LyricLine(start: 0, text: "连接提示结束后的歌词", words: [
-                        LyricWord(text: "连接提示", start: 0, duration: 1),
-                        LyricWord(text: "结束后的歌词", start: 1, duration: 1)
-                    ])
-                ]), identity: LyricsTrackIdentity(title: model.title, artist: model.artist,
-                                                  album: model.album, duration: model.duration))
-            let sound = ConnectivitySoundSpy()
-            let controller = ConnectivityController(model, source: EmptyConnectivitySource(),
-                                                    sound: sound)
-            model.bluetooth = controller
-            let builtIn = DisplayDescriptor(id: "builtin", name: "Built-in display",
-                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), safeAreaTop: 32,
-                auxiliaryLeftWidth: 771.5, auxiliaryRightWidth: 771.5, menuBarHeight: 32, isBuiltIn: true)
-            let external = DisplayDescriptor(id: "external", name: "External display",
-                frame: CGRect(x: -1920, y: -200, width: 1920, height: 1080), safeAreaTop: 0,
-                auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
-            coordinator = WindowCoordinator(model, displayProvider: { [builtIn, external] })
-            coordinator.start(trackPointer: false)
-            ConnectivityVerification.run(model: model, coordinator: coordinator,
-                                          controller: controller, sound: sound, output: output)
-            return
-        }
-
-        #endif
-
-        let lyricsProvider: any LyricsProviding = startupMode == .production
-            ? QQMusicLyricsService() : NoLyricsProvider()
-        model.lyricsController = LyricsController(model: model, provider: lyricsProvider)
+    private func startProduction() {
+        let controllers = constructControllers()
+        model.lyricsController = LyricsController(model: model, makeProvider: { QQMusicLyricsService() })
         model.lyricsController?.start()
 
-        if startupMode == .production {
-            reconcileDisplaySelection()
-            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-                .sink { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.reconcileDisplaySelection()
-                    }
-                }.store(in: &subscriptions)
-        }
-        coordinator = WindowCoordinator(model)
-        coordinator.start(trackPointer: startupMode == .production)
-
-        #if VALORA_DEVELOPMENT
-        if startupMode == .verifyMusic {
-            guard let output = AppRuntimeDefaults.value(after: "--verify-music", arguments: CommandLine.arguments) else {
-                fputs("--verify-music requires an output directory\n", stderr); NSApp.terminate(nil); return
-            }
-            // Existing fake-media/coordinator verification exercises the
-            // independent Calmon status items alongside the notch coordinator.
-            // Calendar data is injected; no production media, Bluetooth,
-            // permission request or EventKit query is started by this QA mode.
-            setupMenu()
-            MusicPresentationVerification.run(model: model, coordinator: coordinator, output: output)
-            return
-        }
-        if startupMode == .previewMusic {
-            // Synthetic preview never starts production media or audio polling.
-            settings.autoCollapse = false
-            settings.hoverEnabled = false
-            setupMenu()
-            previewMusic()
-            if CommandLine.arguments.contains("--preview-long-title") {
-                model.title = "长标题滚动检查 · 原生文字图层与两端渐隐效果"
-                model.artist = "歌手名称滚动检查 · 与标题共享循环周期"
-            }
-            return
-        }
-
-        #endif
+        reconcileDisplaySelection()
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reconcileDisplaySelection()
+                }
+            }.store(in: &subscriptions)
+        let coordinator = WindowCoordinator(model)
+        startCoordinator(coordinator, trackPointer: true)
 
         let actualLogin = LoginItem.isEnabled
         settingsDraft.binding("launchAtLogin", actualLogin).wrappedValue = actualLogin
         setupMenu()
-        lockMusic = LockMusicCoordinator(
+        let lockMusic = LockMusicCoordinator(
             model,
             notchWindowProvider: { [weak coordinator] in coordinator?.lockFallbackPanel },
             notchWindowUpdates: coordinator.activeNotchWindowNumber.eraseToAnyPublisher())
-        lockMusic?.setEnabled(settings.lockPreferences.enabled)
-        model.settings.$lockPreferences.map(\.enabled).removeDuplicates().dropFirst().sink { [weak self] enabled in
-            DispatchQueue.main.async { self?.lockMusic?.setEnabled(enabled) }
-        }.store(in: &subscriptions)
-        let power = DisplayPowerMonitor()
-        displayPower = power
-        power.onChange = { [weak media = model.media] asleep in
-            media?.setAllDisplaysAsleep(asleep)
-            CompactWaveformView.setDisplaysAsleep(asleep)
-        }
-        model.media.refreshDisplayPower = { [weak power] in power?.refresh() }
-        power.followSettings(settings).store(in: &subscriptions)
-        observeNotchQuota(displayPower: power)
-        model.media.start()
-        model.audio.start()
-        model.bluetooth.start()
-        #if VALORA_DEVELOPMENT
-        // `--lock-card-preview` is handled earlier as an isolated preview and
-        // returns before any service starts; `--expand-media` standalone is
-        // rejected there too. Only combinations with `--preview-music` reach
-        // this point, and that preview already expands the panel.
-        #endif
-        if !CommandLine.arguments.contains("--no-settings"),
-           runtimeDefaults.object(forKey: "didLaunchValora") == nil || CommandLine.arguments.contains("--settings") {
+        let session = DesktopServices(controllers: controllers, lockMusic: lockMusic)
+        services = session
+        session.start()
+
+        if !arguments.contains("--no-settings"),
+           runtimeDefaults.object(forKey: "didLaunchValora") == nil || arguments.contains("--settings") {
             runtimeDefaults.set(true, forKey: "didLaunchValora")
             // QA-only: open Settings on a specific page, e.g.
             // `--settings --settings-page "Lock Screen"`.
-            if let title = AppRuntimeDefaults.value(after: "--settings-page", arguments: CommandLine.arguments),
+            if let title = AppRuntimeDefaults.value(after: "--settings-page", arguments: arguments),
                let page = SettingsPage.allCases.first(where: { $0.rawValue == title }) {
                 settingsNavigation.page = page
             }
             showSettings()
         }
-        if let output = AppRuntimeDefaults.value(after: "--diagnostic", arguments: CommandLine.arguments) {
+        if let output = AppRuntimeDefaults.value(after: "--diagnostic", arguments: arguments) {
             writeLiveDiagnostic(to: output)
         }
     }
@@ -535,36 +178,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Read-only production diagnostic. Records flags only; never song text,
     /// artist, album, artwork bytes, player bundle IDs or output device names.
     private func writeLiveDiagnostic(to path: String) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard let self else { return }
-            let model = self.model
-            let info: [String: Any] = [
-                "trackPresent": model.hasTrack,
-                "playing": model.playing,
-                "canSeek": model.mediaCanSeek,
-                "canSkip": model.mediaCanSkip,
-                "canControl": model.mediaCanControl,
-                "durationValid": MediaProgressState.validDuration(model.duration),
-                "elapsedWithinDuration": model.elapsed <= model.duration + 0.001,
-                "artworkPresent": model.artwork != nil,
-                "musicActivityVisible": model.showsMusicActivity,
-                "expanded": model.expanded,
-                "presentationPhase": model.presentation.phase.rawValue,
-                "hasPhysicalNotch": model.notchGeometry.hasPhysicalNotch,
-                "visibleSize": NSStringFromSize(model.visibleSize),
-                "nativeNotchSize": NSStringFromSize(model.nativeNotchSize),
-                "panelVisible": self.coordinator.panel.isVisible,
-                "panelSharingType": self.coordinator.panel.sharingType.rawValue,
-                "outputKind": model.output.kind,
-                "outputNamePresent": !model.output.name.isEmpty,
-                "canSetVolume": model.output.canSetVolume,
-                "canMute": model.output.canMute,
-                "sourceIsSystem": model.source == "系统",
-                "mediaErrorPresent": model.mediaError != nil,
-                "playerCommandSent": false,
-                "privateMetadataRecorded": false
-            ]
+        diagnosticTask?.cancel()
+        diagnosticTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+            guard let self, !Task.isCancelled, self.phase == .running else { return }
+            let info = Self.diagnosticFields(model: self.model, panel: self.coordinator?.panel)
             let directory = URL(fileURLWithPath: path, isDirectory: true)
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             if let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]) {
@@ -572,6 +190,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             NSApp.terminate(nil)
         }
+    }
+
+    /// Display reconciliation can leave the desktop without a panel. Report
+    /// that state and still complete the diagnostic on its original deadline.
+    static func diagnosticFields(model: AppModel, panel: NSWindow?) -> [String: Any] {
+        [
+            "trackPresent": model.hasTrack,
+            "playing": model.playing,
+            "canSeek": model.playbackSource.canSeek,
+            "canSkip": model.playbackSource.canSkip,
+            "canControl": model.playbackSource.canControl,
+            "durationValid": MediaProgressState.validDuration(model.duration),
+            "elapsedWithinDuration": model.elapsed <= model.duration + 0.001,
+            "artworkPresent": model.artwork != nil,
+            "musicActivityVisible": model.showsMusicActivity,
+            "expanded": model.expanded,
+            "presentationPhase": model.presentation.phase.rawValue,
+            "hasPhysicalNotch": model.notchGeometry.hasPhysicalNotch,
+            "visibleSize": NSStringFromSize(model.visibleSize),
+            "nativeNotchSize": NSStringFromSize(model.nativeNotchSize),
+            "panelVisible": panel?.isVisible ?? false,
+            "panelSharingType": panel?.sharingType.rawValue as Any? ?? NSNull(),
+            "outputKind": model.output.kind,
+            "outputNamePresent": !model.output.name.isEmpty,
+            "canSetVolume": model.output.canSetVolume,
+            "canMute": model.output.canMute,
+            "sourceIsSystem": model.playbackSource.name == "系统",
+            "mediaErrorPresent": model.playbackSource.error != nil,
+            "playerCommandSent": false,
+            "privateMetadataRecorded": false
+        ]
     }
 
     private func installApplicationStatusItemIfNeeded() {
@@ -595,16 +244,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = item
     }
 
-    /// Lazily builds the provider once. Without a local engine the provider still
-    /// exists, reports `missingEngine`, and never spawns anything.
-    private static func makeCodexUsageProvider() -> CodexUsageProvider {
-        let client = CodexAppServerClient.locate().map { CodexAppServerClient(executable: $0) }
-        return CodexUsageProvider(readLimits: {
-            guard let client else { throw CodexUsageError.missingEngine }
-            return try await client.readRateLimits()
-        })
-    }
-
     private func setApplicationStatusItemVisible(_ visible: Bool) {
         if visible { installApplicationStatusItemIfNeeded() }
         else { statusItem?.isVisible = false }
@@ -614,32 +253,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsDraft.reconcileDisplaySelection(in: LockDisplayPolicy.availableDisplays())
     }
 
-    private func observeNotchQuota(displayPower: DisplayPowerMonitor) {
-        let systemLocked = Deferred {
-            let center = DistributedNotificationCenter.default()
-            let lock = center.publisher(for: Notification.Name("com.apple.screenIsLocked")).map { _ in true }
-            let unlock = center.publisher(for: Notification.Name("com.apple.screenIsUnlocked")).map { _ in false }
-            return lock.merge(with: unlock)
-                .receive(on: DispatchQueue.main)
-                .prepend(LockActivationRegistry.productionSessionLocked() ?? false)
+    private func applyMenuVisibility(_ item: SettingsDraft.MenuVisibility) {
+        guard let menuBarModules else { return }
+        let visible = settingsDraft.value(item.rawValue, true)
+        switch item {
+        case .monitor: menuBarModules.setSystemMonitorVisible(visible)
+        case .application: setApplicationStatusItemVisible(visible)
         }
-        codexBinding = CodexNotchDemand.observe(model, systemLocked: systemLocked.eraseToAnyPublisher(),
-            displaysAsleep: displayPower.$allDisplaysAsleep.eraseToAnyPublisher(),
-            makeProvider: Self.makeCodexUsageProvider)
-    }
-
-    private func applyFeatureSettings() {
-        guard menuBarModules != nil else { return }
-        menuBarModules?.setSystemMonitorVisible(settingsDraft.value("enableSystemMonitor", true))
-        menuBarModules?.setCalendarVisible(true)
-        setApplicationStatusItemVisible(settingsDraft.value("showApplicationMenuBarIcon", true))
     }
 
     private func refreshCalendarHolidaysAfterSettings() {
         menuBarModules?.refreshCalendarHolidays()
     }
 
-    /// Borderless ribbon V alpha mask; macOS supplies the menu-bar tint.
+    /// The tilted Listener uses a separate alpha mask tinted by macOS.
     private func statusBarImage() -> NSImage {
         let size = NSSize(width: 22, height: 18)
         let image = NSImage(size: size)
@@ -659,15 +286,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupMenu() {
         guard menuBarModules == nil else { return }
-        if settingsDraft.value("showApplicationMenuBarIcon", true) {
-            installApplicationStatusItemIfNeeded()
-        }
+        setApplicationStatusItemVisible(settingsDraft.value("showApplicationMenuBarIcon", true))
 
-        let previewData = startupMode == .previewMenuBarModules
-            || startupMode == .previewMusic
-            || startupMode == .verifyMusic
         let calendar: CalmonCalendarModel
-        if previewData || startupMode != .production {
+        if startupMode != .production {
             calendar = CalmonCalendarModel(
                 provider: HolidayProvider(authorizationCheck: { false }),
                 readGate: { true }, preview: true)
@@ -692,24 +314,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             monitor: monitor, calendar: calendar,
             onSettings: { [weak self] in self?.showSettings() },
             onQuit: { [weak self] in self?.quit() })
-        menuBarModules?.setSystemMonitorVisible(settingsDraft.value("enableSystemMonitor", true))
+        applyMenuVisibility(.monitor)
         menuBarModules?.setCalendarVisible(true)
         menuBarModules?.start()
-        setApplicationStatusItemVisible(settingsDraft.value("showApplicationMenuBarIcon", true))
         if startupMode == .production {
             CalendarAuthorizationRefresh.subscribe(appPermissions) { [weak self] in
                 self?.refreshCalendarHolidaysAfterSettings()
             }.store(in: &subscriptions)
-            NotificationCenter.default.publisher(for: Notification.Name("ValoraSettingsDraftChanged"))
-                .sink { [weak self] _ in
-                    MainActor.assumeIsolated { self?.refreshCalendarHolidaysAfterSettings() }
-                }
-                .store(in: &subscriptions)
-            NotificationCenter.default.publisher(for: Notification.Name("ValoraSettingsDraftChanged"))
-                .sink { [weak self] _ in
-                    Task { @MainActor in self?.applyFeatureSettings() }
-                }
-                .store(in: &subscriptions)
+            settingsDraft.observeMenuChanges(
+                refreshHolidays: { [weak self] in self?.refreshCalendarHolidaysAfterSettings() },
+                updateVisibility: { [weak self] in self?.applyMenuVisibility($0) }
+            ).store(in: &subscriptions)
         }
 
         let main = NSMenu()
@@ -731,16 +346,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Native feature-switch QA entry. It reuses the real status-item/menu
     /// construction but never starts production media services.
     func setupMenuForVerification() { setupMenu() }
-    func applyFeatureSettingsForVerification() { applyFeatureSettings() }
+    func applyFeatureSettingsForVerification() {
+        applyMenuVisibility(.monitor)
+        menuBarModules?.setCalendarVisible(true)
+        applyMenuVisibility(.application)
+    }
     var applicationStatusItemForVerification: NSStatusItem? { statusItem }
     var menuBarModulesForVerification: MenuBarModuleController? { menuBarModules }
 
-    func removeApplicationStatusItemForVerification() {
-        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
-        statusItem = nil
-        statusMenu = nil
-    }
-
+    func removeApplicationStatusItemForVerification() { removeApplicationStatusItem() }
 
     /// QA entry that reuses the exact production application-menu builder.
     /// It does not start media, configure a status item, or dispatch any menu
@@ -761,9 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         if model.hasTrack, settings.nowPlayingEnabled {
             let controls: [(String, String, Selector, Bool)] = [
-                (model.playing ? "暂停" : "播放", model.playing ? "pause.fill" : "play.fill", #selector(playPause), model.mediaCanControl),
-                ("上一首", "backward.end.fill", #selector(previous), model.mediaCanSkip),
-                ("下一首", "forward.end.fill", #selector(next), model.mediaCanSkip)
+                (model.playing ? "暂停" : "播放", model.playing ? "pause.fill" : "play.fill", #selector(playPause), model.playbackSource.canControl),
+                ("上一首", "backward.end.fill", #selector(previous), model.playbackSource.canSkip),
+                ("下一首", "forward.end.fill", #selector(next), model.playbackSource.canSkip)
             ]
             for (title, symbol, action, enabled) in controls {
                 let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -810,9 +424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .version: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         ])
     }
-    @objc private func playPause() { model.media.command(2) }
-    @objc private func next() { model.media.command(4) }
-    @objc private func previous() { model.media.command(5) }
+    @objc private func playPause() { model.send(.playPause) }
+    @objc private func next() { model.send(.next) }
+    @objc private func previous() { model.send(.previous) }
     @objc private func quit() { NSApp.terminate(nil) }
 
 
@@ -824,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let requester = BluetoothAuthorizationRequester()
         bluetoothAuthorizationRequester = requester
         requester.request { [weak self] in
-            guard let self else { return }
+            guard let self, self.phase != .terminated else { return }
             self.bluetoothAuthorizationRequester = nil
             self.appPermissions.refresh()
         }
@@ -832,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func showSettings() {
         if settingsWindow == nil {
-            let view = SettingsView(model:model,settings:settings,navigation:settingsNavigation,
+            let view = SettingsView(settings:settings,navigation:settingsNavigation,
                                     draft:settingsDraft,permissions:appPermissions)
             let (window, _) = SettingsWindowFactory.make(rootView: view)
             window.center()
@@ -846,48 +460,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    #if VALORA_DEVELOPMENT
-    func previewMusic() {
-        model.media?.invalidate()
-        model.previewMode = true
-        model.title = "音乐面板预览"
-        model.artist = "界面与动画检查 · 非真实播放"
-        model.source = "预览"
-        model.playing = true
-        model.duration = 236
-        model.elapsed = 74
-        model.artwork = nil
-        model.pinned = true
-        settings.showNotch = true
-        coordinator.expand()
-    }
-    #endif
-
     func applicationWillTerminate(_ notification: Notification) {
-        // Do not touch the lazy model here when no controller was constructed;
-        // termination must not create an AppModel/ConnectivityController and
-        // accidentally start its lifecycle.
-        codexBinding?.cancel()
-        codexBinding = nil
-        displayPower?.onChange = nil
-        displayPower?.stop()
-        displayPower = nil
-        if modelWasLoaded {
-            model.codexUsage?.stop()
-            lockMusic?.stop()
-            lockMusic = nil
+        guard phase != .terminated else { return }
+        phase = .terminated
+        diagnosticTask?.cancel()
+        diagnosticTask = nil
+        subscriptions.removeAll()
+        coordinator?.cancelPendingHover()
+        if let services {
+            services.stop()
+            self.services = nil
+        } else if modelWasLoaded {
+            // Development launches may own injected controllers without a
+            // production session. Never load the lazy model just to stop it.
             #if VALORA_DEVELOPMENT
             lockCardPreview?.stop()
             lockCardPreview = nil
             #endif
+            model.codexUsage?.stop()
             model.lyricsController?.cancel()
             model.media?.stop()
             model.audio?.stop()
             model.bluetooth?.stop()
         }
+        // The lock coordinator has now detached the desktop fallback window.
+        coordinator = nil
         menuBarModules?.stop()
         menuBarModules = nil
-        coordinator?.cancelPendingHover()
+        removeApplicationStatusItem()
     }
+
+    private func removeApplicationStatusItem() {
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        statusItem = nil
+        statusMenu = nil
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

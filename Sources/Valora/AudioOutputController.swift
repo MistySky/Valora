@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import NativeBridge
+import Observation
 import ReferenceCore
 
 @MainActor
@@ -37,6 +38,15 @@ struct AudioOutputState: Equatable {
     var muted = false, canMute = false, canSetVolume = false
     var effectivelyMuted: Bool { muted || volume <= 0 }
     var volumeButtonSymbol: String { effectivelyMuted ? "speaker.slash.fill" : "speaker.wave.1.fill" }
+    var route: AudioOutputRoute {
+        AudioOutputRoute(uid: uid, name: name, modelUID: modelUID, kind: kind, port: port)
+    }
+}
+
+/// The output button needs device identity and appearance, never slider feedback.
+struct AudioOutputRoute: Equatable {
+    let uid, name, modelUID, kind, port: String
+
     var symbol: String {
         if let model = AirPodsModel.identify(modelUID: modelUID) {
             if NSImage(systemSymbolName: model.symbol, accessibilityDescription: nil) != nil { return model.symbol }
@@ -48,6 +58,22 @@ struct AudioOutputState: Equatable {
         if text.contains("airpods") { return "airpods" }
         if text.contains("headphone") || text.contains("耳机") || kind == "bluetooth" { return "headphones" }
         return kind == "builtIn" ? (ARComputerIsPortable() ? "laptopcomputer" : "desktopcomputer") : "hifispeaker"
+    }
+}
+
+/// SwiftUI tracks the route and the complete control snapshot independently.
+/// A drag changes the latter without invalidating the player or the notch.
+@MainActor
+@Observable
+final class AudioOutputStore {
+    private(set) var state = AudioOutputState()
+    private(set) var route = AudioOutputState().route
+
+    func set(_ next: AudioOutputState) {
+        guard next != state else { return }
+        let nextRoute = next.route
+        if nextRoute != route { route = nextRoute }
+        state = next
     }
 }
 
@@ -71,6 +97,14 @@ final class AudioOutputController {
 
     unowned let model: AppModel
     private var timer: Timer?
+    var pollInterval: TimeInterval? { timer?.timeInterval }
+    private let events: AudioOutputEvents?
+    private var enabled = false
+    private var observingOutput = false
+    private var playerVisible = false
+    private var needsRebind = false
+    private var queuedRefresh: Task<Void, Never>?
+    private var visibilitySubscription: AnyCancellable?
     private var musicSubscription: AnyCancellable?
     private var lastAudible: [String: Double] = [:]
     private var pendingTask: AudioWriteTask?
@@ -80,24 +114,37 @@ final class AudioOutputController {
     private let scheduler: AudioWriteScheduling
     private let readOutput: () -> [AnyHashable: Any]
     init(_ model: AppModel,
-         volumeWriter: @escaping (String, Double) -> Bool = { ARSetOutputVolume($0, $1) },
-         muteWriter: @escaping (String, Bool) -> Bool = { ARSetOutputMuted($0, $1) },
+         volumeWriter: ((String, Double) -> Bool)? = nil,
+         muteWriter: ((String, Bool) -> Bool)? = nil,
          scheduler: AudioWriteScheduling? = nil,
-         readOutput: @escaping () -> [AnyHashable: Any] = { ARAudioOutputSnapshot() }) {
+         readOutput: (() -> [AnyHashable: Any])? = nil,
+         events: AudioOutputEvents? = nil) {
         self.model = model
-        self.volumeWriter = volumeWriter
-        self.muteWriter = muteWriter
+        // Both native writers query the current hardware before applying a
+        // change. A fixture must opt into its own writers and listeners.
+        let native = readOutput == nil
+        self.volumeWriter = volumeWriter ?? { native && ARSetOutputVolume($0, $1) }
+        self.muteWriter = muteWriter ?? { native && ARSetOutputMuted($0, $1) }
         self.scheduler = scheduler ?? DispatchAudioWriteScheduler()
-        self.readOutput = readOutput
+        self.readOutput = readOutput ?? { ARAudioOutputSnapshot() }
+        self.events = events ?? (native ? AudioOutputEvents() : nil)
     }
     func start() {
         guard musicSubscription == nil else { return }
+        visibilitySubscription = model.$presentation.map(\.retainsExpandedContent)
+            .combineLatest(model.lockScreen.$musicCardVisible)
+            .map { $0 || $1 }.removeDuplicates()
+            .sink { [weak self] visible in
+                guard let self else { return }
+                self.playerVisible = visible
+                guard self.enabled else { return }
+                self.schedulePoll()
+                if visible { self.queueRefresh(.route) }
+            }
         musicSubscription = model.settings.$nowPlayingEnabled.removeDuplicates().sink { [weak self] enabled in
             guard let self else { return }
-            if enabled {
-                self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.refresh() }
-                }
+            if enabled && !self.model.previewMode {
+                self.enabled = true
                 self.refresh()
             } else {
                 self.stopPolling()
@@ -106,21 +153,80 @@ final class AudioOutputController {
     }
     func stop() {
         musicSubscription = nil
+        visibilitySubscription = nil
         stopPolling()
     }
     isolated deinit { stop() }
 
     private func stopPolling() {
+        enabled = false
+        events?.stop()
+        observingOutput = false
+        needsRebind = false
+        queuedRefresh?.cancel()
+        queuedRefresh = nil
         timer?.invalidate(); timer = nil
         cancelVolumeChange()
     }
+
+    // Keep the original cadence while controls are on screen or a driver
+    // cannot be observed. The idle poll repairs silently missed notifications.
+    private func schedulePoll() {
+        let interval: TimeInterval = observingOutput && !playerVisible ? 30 : 0.5
+        guard interval != pollInterval else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+            let id = ObjectIdentifier(timer)
+            MainActor.assumeIsolated {
+                guard let self, let timer = self.timer, ObjectIdentifier(timer) == id else { return }
+                self.refresh()
+            }
+        }
+        if interval > 1 { timer?.tolerance = 1 }
+    }
+
+    private func queueRefresh(_ change: AudioOutputEvents.Change) {
+        guard enabled else { return }
+        // The write transaction already schedules a verified read. Route and
+        // topology changes still interrupt a drag, even if the name is equal.
+        if change == .level, localTarget != nil { return }
+        if change == .topology { needsRebind = true }
+        guard queuedRefresh == nil else { return }
+        queuedRefresh = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.queuedRefresh = nil
+            self.refresh()
+        }
+    }
+
     private func cancelVolumeChange() {
         localTarget = nil
         pendingTask?.cancel(); pendingTask = nil
     }
     func refresh() {
-        guard timer != nil, !model.previewMode else { return }
-        let d = readOutput()
+        guard enabled, !model.previewMode else { return }
+        queuedRefresh?.cancel()
+        queuedRefresh = nil
+        if needsRebind {
+            events?.stop()
+            needsRebind = false
+        }
+        var d = readOutput()
+        if let events {
+            switch events.bind(d, onChange: { [weak self] in self?.queueRefresh($0) }) {
+            case .current:
+                observingOutput = true
+            case .unavailable:
+                observingOutput = false
+            case .installed:
+                // Close the read-to-registration race before publishing. If
+                // the route moved again, retry on the fast poll, never spin.
+                d = readOutput()
+                observingOutput = events.matches(d)
+                if !observingOutput { events.stop() }
+            }
+        }
+        schedulePoll()
         var state = AudioOutputState(uid: d["uid"] as? String ?? "", name: d["name"] as? String ?? "",
             modelUID: d["modelUID"] as? String ?? "", kind: d["kind"] as? String ?? "", port: d["port"] as? String ?? "",
             volume: (d["volume"] as? NSNumber)?.doubleValue ?? 0, muted: d["muted"] as? Bool ?? false,
@@ -136,7 +242,7 @@ final class AudioOutputController {
         if localTarget == nil, state.volume > 0 { lastAudible[state.uid] = state.volume }
         if model.output != state {
             model.output = state
-            if model.audioOutput != state.name { model.audioOutput = state.name }
+            if model.connection.outputName != state.name { model.connection.outputName = state.name }
         }
     }
     func stepVolume(_ action: VolumeKeyAction, fine: Bool) {
@@ -145,7 +251,7 @@ final class AudioOutputController {
         setVolume(VolumeStep.target(current: current, action: action, fine: fine), expectedUID: model.output.uid)
     }
     func setVolume(_ value: Double, expectedUID: String) {
-        guard timer != nil else { return }
+        guard enabled else { return }
         guard value.isFinite, !expectedUID.isEmpty, model.output.uid == expectedUID,
               model.output.canSetVolume else { refresh(); return }
         let target = min(1, max(0, value))
@@ -162,7 +268,7 @@ final class AudioOutputController {
         var feedback = model.output
         feedback.volume = target
         if target > 0 { feedback.muted = false }
-        if feedback != model.output { model.output = feedback }
+        model.output = feedback
         pendingTask = scheduler.schedule(after: speed.writeDelay) { [weak self] in
             guard let self, self.localTarget === change, self.model.output.uid == expectedUID else { return }
             let written = self.volumeWriter(expectedUID, target)
@@ -181,7 +287,7 @@ final class AudioOutputController {
         }
     }
     func toggleMute() {
-        guard timer != nil else { return }
+        guard enabled else { return }
         let output = model.output
         cancelVolumeChange()
         if output.effectivelyMuted {

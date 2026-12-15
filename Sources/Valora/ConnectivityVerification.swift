@@ -74,15 +74,15 @@ enum ConnectivityVerification {
                                   single: nil, active: false, isAirPods: true, modelUID: "unknown")
             controller.verificationApply(snapshot([base, low]))
             await settle(0.2)
-            check("first snapshot learns baseline without a toast", model.connectionToast == nil)
+            check("first snapshot learns baseline without a toast", model.connection.toast == nil)
             check("first snapshot does not play a low-battery sound", sound.plays == 0)
 
             let pro = AudioDevice(id: "pro", name: "AirPods Pro 2", left: 84, right: 79,
                                   single: nil, active: true, isAirPods: true, modelUID: "2014 4c")
             controller.verificationApply(snapshot([base, low, pro]))
             await settle(0.55)
-            check("new connected AirPods shows a toast", model.connectionToast?.id == pro.id)
-            check("new connection is not low-battery", !model.connectionLowBattery)
+            check("new connected AirPods shows a toast", model.connection.toast?.id == pro.id)
+            check("new connection is not low-battery", !model.connection.lowBattery)
             check("connection toast uses compact notification width",
                   model.visibleSize.width == model.nativeNotchSize.width
                   + NotchNotification.connectedAirPods.widthAddition(
@@ -90,18 +90,18 @@ enum ConnectivityVerification {
             check("connection toast suppresses the lyric row", !model.showsCompactLyrics)
             try? capture("compact-connection-3d-layer")
 
-            let arrival = model.connectionArrivalGeneration
+            let arrival = model.connection.arrivalGeneration
             var late = pro
             late.modelUID = "2013 4c"
             late.left = 82
             late.right = 77
             controller.verificationApply(snapshot([base, low, late]))
             await settle(0.25)
-            check("late model metadata updates the current toast", model.connectionToast?.movie == "airpods-3")
-            check("late metadata does not replay arrival", model.connectionArrivalGeneration == arrival)
+            check("late model metadata updates the current toast", model.connection.toast?.movie == "airpods-3")
+            check("late metadata does not replay arrival", model.connection.arrivalGeneration == arrival)
 
             check("automatic appearance keeps 3D enabled", model.settings.connectivityPreferences.uses3DModels)
-            check("known model resolves a bundled movie name", model.connectionToast?.movie == "airpods-3")
+            check("known model resolves a bundled movie name", model.connection.toast?.movie == "airpods-3")
             try? capture("compact-connection-3d-layer-not-in-bitmap")
 
             let unknown = AudioDevice(id: "unknown", name: "AirPods (unknown model)", left: nil,
@@ -109,8 +109,8 @@ enum ConnectivityVerification {
                                      modelUID: "unknown")
             controller.verificationApply(snapshot([base, low, late, unknown]))
             await settle(0.35)
-            check("unknown model falls back to a generic AirPods symbol", model.connectionToast?.symbol == "airpods")
-            check("unknown model has no movie asset", model.connectionToast?.movie == nil)
+            check("unknown model falls back to a generic AirPods symbol", model.connection.toast?.symbol == "airpods")
+            check("unknown model has no movie asset", model.connection.toast?.movie == nil)
             try? capture("compact-connection-unknown-symbol")
 
             var lowNow = low
@@ -118,7 +118,7 @@ enum ConnectivityVerification {
             lowNow.right = 20
             controller.verificationApply(snapshot([base, lowNow, late, unknown]))
             await settle(0.45)
-            check("crossing 20% shows the low-battery state", model.connectionLowBattery)
+            check("crossing 20% shows the low-battery state", model.connection.lowBattery)
             check("crossing 20% plays the low-battery sound once", sound.plays == 1)
             check("low-battery toast uses the recovered red-ring width",
                   model.visibleSize.width == model.nativeNotchSize.width
@@ -134,27 +134,27 @@ enum ConnectivityVerification {
             model.settings.bluetoothEnabled = false
             await settle(0.35)
             check("switch off clears devices and toast",
-                  model.devices.isEmpty && model.connectionToast == nil)
+                  model.connection.devices.isEmpty && model.connection.toast == nil)
             check("switch off stops an active low-battery sound", sound.stops >= 1)
             controller.verificationApply(snapshot([base, low, late]))
             await settle(0.2)
-            check("late snapshot after switch off stays ignored", model.connectionToast == nil)
+            check("late snapshot after switch off stays ignored", model.connection.toast == nil)
 
             model.settings.bluetoothEnabled = true
             await settle(0.3)
             controller.verificationApply(snapshot([base, low]))
             await settle(0.2)
-            check("re-enable first snapshot is baseline only", model.connectionToast == nil)
+            check("re-enable first snapshot is baseline only", model.connection.toast == nil)
             controller.verificationApply(snapshot([base, low, pro]))
             await settle(0.45)
-            check("re-enable new connection is detected after baseline", model.connectionToast?.id == pro.id)
+            check("re-enable new connection is detected after baseline", model.connection.toast?.id == pro.id)
 
             let ids = coordinator.verificationScreenIDs
             if ids.count > 1 {
                 coordinator.verificationActivateScreen(ids[1])
                 await settle(0.4)
                 check("active screen owns the connection surface",
-                      coordinator.verificationActiveScreenID == ids[1] && model.connectionToast != nil)
+                      coordinator.verificationActiveScreenID == ids[1] && model.connection.toast != nil)
                 try? capture("active-connection")
                 if let passive = coordinator.verificationSecondaryPanels.first {
                     try? capture("passive-connection-static", view: passive.view)
@@ -179,11 +179,11 @@ enum ConnectivityVerification {
             coordinator.expand()
             await settle(0.5)
             check("expanded music survives an active compact connection toast",
-                  model.expanded && model.connectionToast != nil)
+                  model.expanded && model.connection.toast != nil)
             try? capture("expanded-music-with-connection-pending")
             coordinator.collapse()
             await settle(0.35)
-            check("collapse restores compact connection surface", model.connectionToast != nil)
+            check("collapse restores compact connection surface", model.connection.toast != nil)
 
             // A fresh prompt expires after the fixed five seconds and the
             // existing lyric row returns without another network request.
@@ -191,11 +191,11 @@ enum ConnectivityVerification {
                                     single: nil, active: true, isAirPods: true, modelUID: "2014 4c")
             controller.verificationApply(snapshot([base, low, pro, final]))
             await settle(0.3)
-            check("final prompt is visible before expiry (\(model.connectionToast?.id ?? "nil"), known=\(controller.verificationKnownIDs.sorted()))",
-                  model.connectionToast?.id == final.id)
+            check("final prompt is visible before expiry (\(model.connection.toast?.id ?? "nil"), known=\(controller.verificationKnownIDs.sorted()))",
+                  model.connection.toast?.id == final.id)
             try? capture("compact-connection-before-expiry")
             await settle(5.2)
-            check("fixed five-second prompt expires", model.connectionToast == nil)
+            check("fixed five-second prompt expires", model.connection.toast == nil)
             check("lyrics return after connection prompt", model.showsCompactLyrics)
             try? capture("compact-connection-restored-lyrics")
 

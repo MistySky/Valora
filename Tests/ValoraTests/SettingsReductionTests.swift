@@ -23,6 +23,9 @@ final class SettingsReductionTests: XCTestCase {
         model.playing = true
         settings.nowPlayingEnabled = true
         settings.autoCollapse = false
+    }
+
+    private func startOffscreenCoordinator() {
         let display = DisplayDescriptor(id: "test", name: "Offscreen fixture",
             frame: CGRect(x: -20000, y: -20000, width: 1920, height: 1080),
             safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
@@ -39,12 +42,13 @@ final class SettingsReductionTests: XCTestCase {
     }
 
     func testHoverDelayExpandsAndCanBeCancelledByDisable() async {
+        startOffscreenCoordinator()
         settings.hoverEnabled = false
         coordinator.pointerChanged(true)
         XCTAssertFalse(coordinator.hasPendingHoverExpansion)
         coordinator.pointerChanged(false)
         settings.bluetoothEnabled = true
-        model.devices = [.init(id: "fixture", name: "AirPods", left: 55, right: 81,
+        model.connection.devices = [.init(id: "fixture", name: "AirPods", left: 55, right: 81,
                                single: nil, active: true, isAirPods: true)]
         settings.hoverEnabled = true
         settings.hoverDelay = 0.05
@@ -65,6 +69,7 @@ final class SettingsReductionTests: XCTestCase {
     }
 
     func testPointerExitAndStopCancelPendingHover() async {
+        startOffscreenCoordinator()
         settings.hoverEnabled = true
         settings.hoverDelay = 0.12
         coordinator.pointerChanged(true)
@@ -85,7 +90,8 @@ final class SettingsReductionTests: XCTestCase {
             try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
         }
         let models = try text("Sources/Valora/Models.swift")
-        let coordinatorText = try text("Sources/Valora/WindowCoordinator.swift")
+        let coordinatorText = try ["WindowCoordinator", "DesktopSurface", "DesktopHitRegion"]
+            .map { try text("Sources/Valora/\($0).swift") }.joined(separator: "\n")
         let notch = try text("Sources/Valora/NotchView.swift")
         let settingsView = try text("Sources/Valora/SettingsView.swift")
         let progress = try text("Sources/Valora/MediaProgressView.swift")
@@ -117,7 +123,7 @@ final class SettingsReductionTests: XCTestCase {
         XCTAssertFalse(settingsView.contains("Behaviour"), "separate behaviour section remains")
         // Ordinary input capabilities must not be collateral damage.
         XCTAssertTrue(notch.contains("onTapGesture"))
-        XCTAssertTrue(compact.contains("command(2)"))
+        XCTAssertTrue(compact.contains("model.send(.playPause)"))
         XCTAssertTrue(progress.contains("DragGesture"))
         XCTAssertTrue(volume.contains("DragGesture"))
         XCTAssertTrue(settingsView.contains("SettingsSliderRow"))

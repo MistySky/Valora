@@ -2,6 +2,7 @@ import Foundation
 import CoreBluetooth
 import NativeBridge
 import ReferenceCore
+import Synchronization
 
 /// Sendable snapshot crossing from the bounded native query queue to the
 /// MainActor controller. No AppKit objects are stored in AudioDevice.
@@ -17,14 +18,11 @@ protocol ConnectedAudioSource: Sendable {
 /// IOBluetooth can block while initializing its service. The synchronous
 /// IOBluetooth/CoreAudio read runs on one utility queue; the controller keeps
 /// at most one such request in flight and ignores expired generations.
-final class NativeConnectedAudioSource: ConnectedAudioSource, @unchecked Sendable {
+final class NativeConnectedAudioSource: ConnectedAudioSource {
     private let queue = DispatchQueue(label: "com.wangqing.valora.connectivity.devices",
                                       qos: .utility)
 
-    // Only an explicitly marked local acceptance bundle may write up to
-    // three sanitized readings. All state is confined to the utility queue.
-    private var acceptanceSamples: [[String: Int]] = []
-    private var acceptanceStartedAt: TimeInterval?
+    private let acceptance = Mutex(AcceptanceSamples())
 
     func snapshot() async -> ConnectedAudioSnapshot {
         await queue.readUnlessCancelled { self.read() }
@@ -80,28 +78,41 @@ final class NativeConnectedAudioSource: ConnectedAudioSource, @unchecked Sendabl
             productID: productID,
             vendorID: vendorID)
     }
+
+    /// Local acceptance bundles retain at most three sanitized readings in
+    /// the ten seconds after the first active headset. Never retain a device.
+    struct AcceptanceSamples {
+        private var readings: [[String: Int]] = []
+        private var startedAt: TimeInterval?
+
+        mutating func record(_ devices: [AudioDevice], at now: @autoclosure () -> TimeInterval) -> [[String: Int]]? {
+            guard readings.count < 3,
+                  let device = devices.first(where: { $0.active && $0.isAirPods }) else { return nil }
+            let time = now()
+            let start = startedAt ?? time
+            guard time - start < 10 else { return nil }
+            startedAt = start
+            var sample = ["activeAirPods": 1, "elapsedMilliseconds": Int((time - start) * 1000)]
+            sample["modelGeneration"] = device.airPodsModel?.rawValue
+            sample["left"] = device.left
+            sample["right"] = device.right
+            sample["single"] = device.single
+            sample["displayBattery"] = device.battery
+            readings.append(sample)
+            return readings
+        }
+    }
+
     private func recordAcceptanceSample(_ devices: [AudioDevice]) {
         guard Bundle.main.object(forInfoDictionaryKey: "ValoraDeviceAcceptanceSample") as? Bool == true,
-              CBManager.authorization == .allowedAlways,
-              acceptanceSamples.count < 3 else { return }
-        guard let device = devices.first(where: { $0.active && $0.isAirPods }) else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if acceptanceStartedAt == nil { acceptanceStartedAt = now }
-        guard now - (acceptanceStartedAt ?? now) < 10 else { return }
-        // Deliberately excludes name, address, persistent ID and other devices.
-        var sample = ["activeAirPods": 1,
-                      "elapsedMilliseconds": Int((now - (acceptanceStartedAt ?? now)) * 1000)]
-        sample["modelGeneration"] = device.airPodsModel?.rawValue
-        sample["left"] = device.left
-        sample["right"] = device.right
-        sample["single"] = device.single
-        sample["displayBattery"] = device.battery
-        acceptanceSamples.append(sample)
+              CBManager.authorization == .allowedAlways else { return }
+        let readings = acceptance.withLock { $0.record(devices, at: ProcessInfo.processInfo.systemUptime) }
+        guard let readings else { return }
         let directory = URL(fileURLWithPath: "/private/tmp/valora-v0035-device-acceptance", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
-            let data = try JSONSerialization.data(withJSONObject: acceptanceSamples, options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: readings, options: [.prettyPrinted, .sortedKeys])
             let file = directory.appendingPathComponent("readings.json")
             try data.write(to: file, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)

@@ -66,7 +66,7 @@ final class HostedCompactRetractionTests: XCTestCase {
         let model = AppModel(settings: settings)
         model.notchGeometry = .calculate(screenWidth: 1920, safeAreaTop: 0, auxiliaryLeftWidth: nil,
                                          auxiliaryRightWidth: nil, menuBarHeight: 30, simulated: true)
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 88, right: 88,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 88, right: 88,
                                      single: nil, active: true, isAirPods: true)]
         let source = PushSystem()
         let controller = MediaController(model, system: source, tickScheduler: ManualMediaScheduler())

@@ -31,7 +31,7 @@ struct ProductionLineFixture: View {
     private var available: CGFloat { max(1, width - (showsNote ? 22 : 0)) }
     private var isLong: Bool { metrics.totalWidth > available }
     private var current: (index: Int, fraction: Double)? {
-        metrics.currentWord(at: elapsed, line: line)
+        metrics.currentWord(at: elapsed)
     }
     private var fill: CGFloat {
         guard let current else { return 0 }

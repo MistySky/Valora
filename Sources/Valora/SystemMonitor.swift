@@ -61,6 +61,20 @@ final class SystemMonitor {
         var timestamp = Date.distantPast
     }
 
+    /// Only the two displayed percentages can change the status item.
+    struct MenuBarReading: Equatable {
+        let cpu: Int?
+        let memory: Int?
+
+        static func from(_ snapshot: Snapshot) -> Self {
+            func rounded(_ percent: Double?) -> Int? {
+                guard let percent, percent.isFinite else { return nil }
+                return Int(exactly: percent.rounded())
+            }
+            return Self(cpu: rounded(snapshot.cpu.usage), memory: rounded(snapshot.memory?.usedPercent))
+        }
+    }
+
     enum ApplicationState: Equatable {
         case idle
         case loading
@@ -70,7 +84,15 @@ final class SystemMonitor {
 
     // MARK: - Published state
 
-    private(set) var snapshot = Snapshot()
+    private(set) var menuBarReading = MenuBarReading(cpu: nil, memory: nil)
+    private(set) var snapshot = Snapshot() {
+        didSet {
+            // Include CPU baseline resets and injected samples. The open panel
+            // continues to observe every full-precision snapshot.
+            let reading = MenuBarReading.from(snapshot)
+            if reading != menuBarReading { menuBarReading = reading }
+        }
+    }
     private(set) var applications: [AppMemoryReader.AppUsage] = []
     private(set) var applicationState: ApplicationState = .idle
     /// Set only by injected QA/preview; production remains false.
@@ -83,13 +105,12 @@ final class SystemMonitor {
 
     private(set) var isRunning = false
     private var panelVisible = false
-    private var timer: Timer?
+    @ObservationIgnored private var samplingSession: SamplingSession?
     private(set) var isSampling = false
     private(set) var sampleStartCount = 0
     private(set) var sampleCompletionCount = 0
     private(set) var staleSampleDiscardCount = 0
     private var pendingImmediate = false
-    private var sessionAllowsSampling = OSAllocatedUnfairLock(initialState: false)
     private var nextDiskRead = DispatchTime.now()
     private var previousTicks: CPUTicks?
     private var previousTicksAt: DispatchTime?
@@ -100,7 +121,7 @@ final class SystemMonitor {
     /// Optional injected reader is used only by historical QA/audit code. The
     /// production app constructs SystemMonitor without a reader, so opening a
     /// panel never enumerates running applications or reads process memory.
-    nonisolated(unsafe) private let reader: (any AppMemoryReading)?
+    private let reader: (any AppMemoryReading)?
     private let sampleQueue: DispatchQueue
 
     init(reader: (any AppMemoryReading)? = nil,
@@ -111,31 +132,50 @@ final class SystemMonitor {
 
     // MARK: - Lifecycle
 
+    /// The timer and queued system reads share one lifetime. Changes to the
+    /// panel or CPU baseline invalidate samples without retiring this timer.
+    @MainActor
+    final class SamplingSession {
+        let allowsSampling: OSAllocatedUnfairLock<Bool>
+        let timer: Timer
+
+        init(tick: @escaping @MainActor @Sendable () -> Void) {
+            let gate = OSAllocatedUnfairLock(initialState: true)
+            allowsSampling = gate
+            timer = Timer(timeInterval: 3, repeats: true) { _ in
+                Task { @MainActor in
+                    guard gate.withLock({ $0 }) else { return }
+                    tick()
+                }
+            }
+            timer.tolerance = 0.3
+        }
+
+        isolated deinit {
+            allowsSampling.withLock { $0 = false }
+            timer.invalidate()
+        }
+    }
+
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        sessionAllowsSampling = OSAllocatedUnfairLock(initialState: true)
         generation &+= 1
         previousTicks = nil
         previousTicksAt = nil
         snapshot.cpu.usage = nil
-        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        timer.tolerance = 0.3
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        let session = SamplingSession { [weak self] in self?.tick() }
+        samplingSession = session
+        RunLoop.main.add(session.timer, forMode: .common)
         tick(force: isSampling)
     }
 
     func stop() {
         guard isRunning else { return }
         isRunning = false
-        sessionAllowsSampling.withLock { $0 = false }
+        samplingSession = nil
         generation &+= 1
         pendingImmediate = false
-        timer?.invalidate()
-        timer = nil
         previousTicks = nil
         previousTicksAt = nil
         snapshot.cpu.usage = nil
@@ -177,7 +217,7 @@ final class SystemMonitor {
     // MARK: - Scheduling
 
     private func tick(force: Bool = false) {
-        guard isRunning else { return }
+        guard isRunning, let mayRead = samplingSession?.allowsSampling else { return }
         if isSampling {
             // A forced tick (panel opened) is queued so the panel still samples
             // immediately once the in-flight sample finishes.
@@ -197,14 +237,17 @@ final class SystemMonitor {
 
         let priorTicks = previousTicks
         let priorTicksAt = previousTicksAt
-        let runningApps = wantApps ? (self.reader?.runningApplications() ?? []) : []
+        // The injected reader synchronizes its cache with purge/trim. Transfer
+        // only that reader, never the whole monitor, for a blocking sample.
+        let sampleReader = wantApps ? reader : nil
+        let runningApps = sampleReader?.runningApplications() ?? []
         let taskGeneration = generation
 
-        let mayRead = sessionAllowsSampling
         sampleQueue.async { [weak self] in
-            guard let self else { return }
+            guard self != nil else { return }
             guard mayRead.withLock({ $0 }) else {
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
                     self.staleSampleDiscardCount &+= 1
                     self.completeSampling()
                 }
@@ -217,12 +260,16 @@ final class SystemMonitor {
             if doDisk { disk = Self.readDisk() }
             var apps: [AppMemoryReader.AppUsage] = []
             var appState: ApplicationState = .idle
-            if wantApps, let reader = self.reader {
+            if let reader = sampleReader {
                 let result = reader.sample(applications: runningApps)
                 apps = result.rows
                 appState = result.state
             }
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    sampleReader?.trimCache()
+                    return
+                }
                 let stale = !self.isRunning || taskGeneration != self.generation
                 if stale {
                     self.staleSampleDiscardCount &+= 1

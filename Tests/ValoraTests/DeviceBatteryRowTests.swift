@@ -236,7 +236,7 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
             controller.verificationApply(connectedPair(pair, caseBattery: 63))
             for missing: Int? in [0, nil, 101, -1] {
                 controller.verificationApply(connectedPair(pair, caseBattery: missing))
-                XCTAssertEqual(model.devices.first?.nonzeroCaseBattery, 63)
+                XCTAssertEqual(model.connection.devices.first?.nonzeroCaseBattery, 63)
             }
             controller.verificationApply(connectedPair(fallback, caseBattery: 88))
             controller.stop()
@@ -246,11 +246,11 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
         let controller = ConnectivityController(model, source: Empty(), sound: Silent())
         controller.start(polling: false)
         defer { controller.stop() }
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         controller.verificationApply(connectedPair("aabbccddeeff", caseBattery: 0))
-        XCTAssertNil(model.devices.first?.nonzeroCaseBattery)
+        XCTAssertNil(model.connection.devices.first?.nonzeroCaseBattery)
         controller.verificationApply(connectedPair(fallback, caseBattery: nil))
-        XCTAssertNil(model.devices.first?.nonzeroCaseBattery, "A shared name/model fallback cannot identify a pair")
+        XCTAssertNil(model.connection.devices.first?.nonzeroCaseBattery, "A shared name/model fallback cannot identify a pair")
         controller.verificationApply(connectedPair(pair, caseBattery: 0))
         XCTAssertEqual(model.expandedMonitorDevice?.nonzeroCaseBattery, 63)
         XCTAssertNil(model.expandedMonitorDevice?.left)
@@ -270,11 +270,11 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
         controller.verificationApply(connectedPair(pair, caseBattery: 72))
         model.settings.bluetoothEnabled = false
         controller.verificationApply(connectedPair(pair, caseBattery: 25))
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         model.settings.bluetoothEnabled = true
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         controller.verificationApply(connectedPair(pair, caseBattery: nil))
-        XCTAssertEqual(model.devices.first?.nonzeroCaseBattery, 72)
+        XCTAssertEqual(model.connection.devices.first?.nonzeroCaseBattery, 72)
     }
 
     func testTransientGapsKeepModelAndLastNonzeroCaseReadingForTheSamePair() {
@@ -292,7 +292,7 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
                                     active: false, isAirPods: true, modelUID: "",
                                     caseBattery: 62, productID: 0x2013, vendorID: 0x004C)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [confirmed], output: "Speaker"))
-        XCTAssertEqual(model.devices.first?.airPodsModel, .airPods3)
+        XCTAssertEqual(model.connection.devices.first?.airPodsModel, .airPods3)
         XCTAssertEqual(model.expandedMonitorDevice?.airPodsModel?.displayName, "AirPods 3")
 
         let transient = AudioDevice(id: "same", name: "Custom AirPods",
@@ -309,10 +309,10 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
         var update = transient
         update.caseBattery = 0
         controller.verificationApply(ConnectedAudioSnapshot(devices: [update], output: "Speaker"))
-        XCTAssertEqual(model.devices.first?.caseBattery, 62)
+        XCTAssertEqual(model.connection.devices.first?.caseBattery, 62)
         update.caseBattery = 48
         controller.verificationApply(ConnectedAudioSnapshot(devices: [update], output: "Speaker"))
-        XCTAssertEqual(model.devices.first?.caseBattery, 48)
+        XCTAssertEqual(model.connection.devices.first?.caseBattery, 48)
 
         controller.verificationApply(ConnectedAudioSnapshot(devices: [], output: ""))
         XCTAssertNil(model.expandedMonitorDevice,
@@ -323,7 +323,7 @@ final class DeviceBatteryMetadataCacheTests: XCTestCase {
         controller.verificationApply(ConnectedAudioSnapshot(devices: [otherPair], output: "Speaker"))
         XCTAssertNil(model.expandedMonitorDevice?.nonzeroCaseBattery)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [transient], output: "Speaker"))
-        XCTAssertEqual(model.devices.first?.caseBattery, 48)
+        XCTAssertEqual(model.connection.devices.first?.caseBattery, 48)
         controller.stop()
     }
 }

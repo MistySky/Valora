@@ -37,7 +37,7 @@ final class NativeLyricsRowPrototypeTests: XCTestCase {
     private func expected(line: LyricLine?, metrics: LyricsLineMetrics?, elapsed: Double,
                           lineEnd: TimeInterval, width: CGFloat) -> (fill: CGFloat, offset: CGFloat) {
         guard let line, let metrics else { return (0, 0) }
-        let current = metrics.currentWord(at: elapsed, line: line)
+        let current = metrics.currentWord(at: elapsed)
         let fill = LyricsLineLayout.fillWidth(
             prefixWidth: current.map { metrics.prefixes[$0.index] } ?? 0,
             currentWordWidth: current.map { metrics.wordWidths[$0.index] } ?? 0,

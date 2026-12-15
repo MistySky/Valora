@@ -87,7 +87,7 @@ final class PresentationController {
     /// 1.7.9: 100383384 → 100392c34 (idleDuration) → 100392da0.
     /// Changing the input invalidates the old task before starting another one.
     func mediaStateChanged() {
-        let identity = model.hasTrack ? [model.mediaBundleIdentifier,model.title,model.artist,model.album].joined(separator:"\u{0}") : nil
+        let identity = model.hasTrack ? [model.playbackSource.bundleIdentifier,model.title,model.artist,model.album].joined(separator:"\u{0}") : nil
         updateMediaState(identity: identity, playing: model.playing)
     }
 
@@ -102,7 +102,7 @@ final class PresentationController {
 
     private var showsCompactMusicWings: Bool {
         model.showsMusicActivity && model.presentation.phase == .collapsed
-            && !model.isLockStage && model.connectionToast == nil && model.notchSurfaceOnScreen
+            && !model.isLockStage && model.connection.toast == nil && model.notchSurfaceOnScreen
     }
 
     private func updateMediaState(identity: String?, playing: Bool, resetPeek: Bool = false) {
@@ -206,7 +206,7 @@ final class PresentationController {
     }
 
     func expand() {
-        guard !model.expanded, !model.isSessionLocked, !model.isLockStage else { return }
+        guard !model.expanded, !model.lockScreen.isSessionLocked, !model.isLockStage else { return }
         let canOpenMonitor = model.canOpenExpandedMonitor
         guard model.canExpandActivity || canOpenMonitor
                 || (model.settings.nowPlayingEnabled && model.hasIdleStatusLocation) else { return }
@@ -227,7 +227,7 @@ final class PresentationController {
     }
 
     func reconcileExpandedPage() {
-        guard model.expanded, !model.isSessionLocked, !model.isLockStage else { return }
+        guard model.expanded, !model.lockScreen.isSessionLocked, !model.isLockStage else { return }
         if model.expandedShowsMonitor && !model.canOpenExpandedMonitor {
             if model.settings.nowPlayingEnabled { model.expandedShowsMonitor = false }
             else { collapse() }

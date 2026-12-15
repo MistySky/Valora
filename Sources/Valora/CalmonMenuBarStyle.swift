@@ -133,8 +133,8 @@ enum UIStyle {
         return value == value.rounded() ? String(format: "%.0f GB", value) : String(format: "%.1f GB", value)
     }
 
-    static func percentString(_ percent: Double?) -> String {
-        guard let percent, percent.isFinite else { return "--%" }
-        return "\(Int(percent.rounded()))%"
+    static func percentString(_ percent: Int?) -> String {
+        guard let percent else { return "--%" }
+        return "\(percent)%"
     }
 }

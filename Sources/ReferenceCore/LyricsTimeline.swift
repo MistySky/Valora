@@ -80,7 +80,9 @@ public struct LyricsDisplayState: Sendable, Equatable {
 
 public struct LyricTimeline: Sendable, Equatable, Codable {
     public let lines: [LyricLine]
-    private let hasOrderedStarts: Bool
+    /// Only verified finite, ordered starts permit reuse of a line until its
+    /// successor. Decoded legacy timelines can require a prefix scan instead.
+    package let hasOrderedStarts: Bool
     private enum CodingKeys: CodingKey { case lines }
 
     public init(lines: [LyricLine]) {

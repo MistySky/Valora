@@ -1,4 +1,6 @@
-# V0001：直接迁移旧音乐实现至Swift6/macOS27
+# 历史任务 V0001 · 旧音乐实现迁移
+
+本页记录早期迁移任务，仅供追溯。3.0 的开发目标见 [REQUIREMENTS.md](REQUIREMENTS.md)。
 
 用户明确否定旧velora的简化重写路线。目标/Users/wangqing/code/Valora；源/Users/wangqing/code/alcove-revival-archive只读。本任务是直接源代码迁移、裁出音乐范围、升级语言；必须先读AGENTS.md和REQUIREMENTS.md。沿用现有pi会话与模型，不操作Otty、不新开代理、不改历史。
 

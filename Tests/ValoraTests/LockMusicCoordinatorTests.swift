@@ -255,9 +255,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         await drain()
         let writes = factory.windows.map(\.originWrites)
         var geometryPublications = 0
-        let token = model.$lockNotchGeometry.dropFirst().sink { _ in geometryPublications += 1 }
+        let token = model.lockScreen.$notchGeometry.dropFirst().sink { _ in geometryPublications += 1 }
         var ownershipChanges = 0
-        let ownership = Publishers.Merge(model.$lockOverlayReady.dropFirst(), model.$lockNotchMounted.dropFirst())
+        let ownership = Publishers.Merge(model.lockScreen.$overlayReady.dropFirst(), model.lockScreen.$notchMounted.dropFirst())
             .sink { _ in ownershipChanges += 1 }
         coordinator.refresh()
         coordinator.refresh()
@@ -281,7 +281,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let origin = overlay.frame.origin
         let writes = overlay.originWrites
         var mountChanges = 0
-        let mount = model.$lockNotchMounted.dropFirst().sink { _ in mountChanges += 1 }
+        let mount = model.lockScreen.$notchMounted.dropFirst().sink { _ in mountChanges += 1 }
         defer { mount.cancel() }
         coordinator.refresh()
         coordinator.refresh()
@@ -291,7 +291,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.refresh()
         XCTAssertEqual(overlay.frame.origin, origin)
         XCTAssertEqual(overlay.originWrites, writes + 1)
-        XCTAssertTrue(model.lockOverlayReady)
+        XCTAssertTrue(model.lockScreen.overlayReady)
         XCTAssertTrue(overlay.isVisible)
     }
 
@@ -308,7 +308,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         model.title = "Next"
         model.artist = "Artist"
         model.album = "Album"
-        model.mediaBundleIdentifier = "test.player"
+        model.playbackSource.bundleIdentifier = "test.player"
         await drain()
         XCTAssertEqual(reads, 1)
         model.playing = false
@@ -333,13 +333,13 @@ final class LockMusicCoordinatorTests: XCTestCase {
         card.frame.origin.x += 23
         coordinator.refresh()
         XCTAssertEqual(card.frame.origin, expected, "live frame drift must not be hidden by a stale target cache")
-        let oldGeometry = model.lockNotchGeometry
+        let oldGeometry = model.lockScreen.notchGeometry
         display = DisplayDescriptor(id: "external", name: "External",
             frame: CGRect(x: -1920, y: -100, width: 1920, height: 1080), safeAreaTop: 0,
             auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
         coordinator.refresh()
         XCTAssertNotEqual(card.frame.origin, expected)
-        XCTAssertNotEqual(model.lockNotchGeometry, oldGeometry)
+        XCTAssertNotEqual(model.lockScreen.notchGeometry, oldGeometry)
     }
 
     private func drain() async {
@@ -383,7 +383,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.panel.frame.minY, 190.57, accuracy: 0.001,
                        "built-in window must retain its accepted placement")
         XCTAssertEqual(coordinator.informationPanel.frame.midX, builtIn.frame.midX)
-        XCTAssertTrue(model.lockNotchGeometry?.hasPhysicalNotch == true)
+        XCTAssertTrue(model.lockScreen.notchGeometry?.hasPhysicalNotch == true)
 
         screens.value = [external] // Built-in disappears on lid close.
         events.onScreensChanged?()
@@ -395,15 +395,15 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.panel.frame.minY, 526.8, accuracy: 0.001,
                        "production placement must pass external policy: minY300 + height1080 * 0.30")
         XCTAssertEqual(coordinator.informationPanel.frame.midX, external.frame.midX)
-        XCTAssertFalse(model.lockNotchGeometry?.hasPhysicalNotch == true)
+        XCTAssertFalse(model.lockScreen.notchGeometry?.hasPhysicalNotch == true)
         // On a screen without a physical notch the lock shape follows the
         // existing "force simulated notch" switch.
         XCTAssertEqual(settings.forceSimulatedNotch, true)
-        XCTAssertEqual(model.lockNotchGeometry?.compact.height, 24,
+        XCTAssertEqual(model.lockScreen.notchGeometry?.compact.height, 24,
                        "simulated lock geometry must use the simulated shape, not the capsule")
         settings.forceSimulatedNotch = false
         events.onScreensChanged?()
-        XCTAssertEqual(model.lockNotchGeometry?.compact.height, 19.5,
+        XCTAssertEqual(model.lockScreen.notchGeometry?.compact.height, 19.5,
                        "switch off keeps the capsule shape")
         coordinator.stop()
     }
@@ -425,7 +425,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
             XCTAssertEqual(overlay.frame.maxY, target.frame.maxY, file: file, line: line)
             XCTAssertEqual(coordinator.panel.frame.midX, target.frame.midX, file: file, line: line)
             XCTAssertEqual(coordinator.informationPanel.frame.midX, target.frame.midX, file: file, line: line)
-            XCTAssertEqual(model.lockNotchGeometry?.hasPhysicalNotch, target.isBuiltIn, file: file, line: line)
+            XCTAssertEqual(model.lockScreen.notchGeometry?.hasPhysicalNotch, target.isBuiltIn, file: file, line: line)
             XCTAssertEqual(factory.windows.count, 3, file: file, line: line)
         }
         assertTarget(internalScreen)
@@ -521,7 +521,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.appeared, "a working second screen can drive the shared card entrance")
         let second = try XCTUnwrap(factory.windows.first { $0.size.width == 385 && $0.frame.midX == builtIn.frame.midX })
         XCTAssertTrue(second.isVisible)
-        XCTAssertTrue(model.lockMusicCardVisible, "the visible secondary card still needs playback updates")
+        XCTAssertTrue(model.lockScreen.musicCardVisible, "the visible secondary card still needs playback updates")
         space.deniedWindows.removeAll()
         coordinator.refresh()
         XCTAssertTrue(primary.isVisible)
@@ -589,10 +589,10 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
         events.deliverLocked(true)
-        XCTAssertTrue(model.isSessionLocked)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
         coordinator.setEnabled(false)
         XCTAssertFalse(coordinator.enabled)
-        XCTAssertFalse(model.isSessionLocked)
+        XCTAssertFalse(model.lockScreen.isSessionLocked)
         XCTAssertFalse(model.showsLockActivity)
         XCTAssertTrue(factory.windows.allSatisfy(\.closed))
         XCTAssertGreaterThanOrEqual(sound.stopCount, 1)
@@ -640,7 +640,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertTrue(model.showsMusicActivity)
         XCTAssertGreaterThan(model.visibleSize.width, model.notchGeometry.compact.width)
         events.deliverLocked(true)
-        XCTAssertEqual(model.lockIndicator.phase, .locking,
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking,
                        "compact music has side wings too: the production collapsed-player shortcut must not immediately commit the lock badge before those wings retract")
         XCTAssertFalse(model.showsLockActivity)
     }
@@ -652,14 +652,14 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertFalse(model.expanded)
         XCTAssertGreaterThan(model.visibleSize.width, model.notchGeometry.compact.width)
         events.deliverLocked(true)
-        XCTAssertEqual(model.lockIndicator.phase, .locking)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking)
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
         XCTAssertEqual(model.visibleSize, model.notchGeometry.compact)
         XCTAssertFalse(model.showsMusicActivity)
         XCTAssertFalse(model.showsLockActivity)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         XCTAssertTrue(model.showsLockActivity)
     }
 
@@ -669,9 +669,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         defer { coordinator.stop() }
         events.deliverLocked(false)
-        XCTAssertEqual(model.lockIndicator.phase, .unlocking)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .unlocking)
         scheduler.tasks.first(where: { $0.delay == 0.8 && !$0.cancelled })?.fire()
-        XCTAssertEqual(model.lockIndicator.phase, .restoring)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .restoring)
         XCTAssertFalse(model.showsMusicActivity,
                        "after open-lock glyph, a distinct neutral collapse must precede restoring music; directly showing music only crossfades content")
         XCTAssertEqual(model.visibleSize, model.notchGeometry.compact,
@@ -683,25 +683,25 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         let topBefore = model.contour.topInset
         events.deliverLocked(true)
-        XCTAssertEqual(model.lockIndicator.phase, .locking)
-        XCTAssertTrue(model.isSessionLocked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
         XCTAssertTrue(model.isLockTransitioning)
         XCTAssertTrue(model.showsMusicActivity, "normal music remains mounted while it collapses")
         XCTAssertFalse(model.showsLockActivity, "the badge must not appear before the collapse completion")
         XCTAssertEqual(collapse.completions.count, 1)
         XCTAssertEqual(model.contour.topInset, topBefore, "transition must stay top-anchored")
         collapse.runNext()
-        XCTAssertEqual(model.lockIndicator.phase, .locking,
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking,
                        "the compact production completion must not jump directly to the badge")
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
         XCTAssertTrue(model.isLockNeutralGeometry)
         XCTAssertFalse(model.showsMusicActivity)
         XCTAssertFalse(model.showsLockActivity)
         XCTAssertEqual(model.visibleSize, model.notchGeometry.compact,
                        "neutral stage must retract compact music side wings before badge expansion")
         model.showsOutputVolume = true
-        model.connectionToast = AudioDevice(id: "toast", name: "AirPods", left: 70, right: 70,
+        model.connection.toast = AudioDevice(id: "toast", name: "AirPods", left: 70, right: 70,
                                              single: nil, active: true, isAirPods: true,
                                              modelUID: "2013 4c")
         model.isPointerInside = true
@@ -711,8 +711,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
                        "neutral geometry must suppress hover deformation")
         XCTAssertEqual(model.contour.topInset, topBefore)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
-        XCTAssertTrue(model.isSessionLocked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
         XCTAssertTrue(model.showsLockActivity)
         XCTAssertFalse(model.showsMusicActivity)
         XCTAssertEqual(model.contour.topInset, topBefore)
@@ -724,23 +724,23 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         completeLockStages()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         let musicNumber = coordinator.panel.windowNumber
         events.deliverLocked(false)
-        XCTAssertEqual(model.lockIndicator.phase, .unlocking)
-        XCTAssertTrue(model.isSessionLocked, "normal music waits for the open-glyph stage")
+        XCTAssertEqual(model.lockScreen.indicator.phase, .unlocking)
+        XCTAssertTrue(model.lockScreen.isSessionLocked, "normal music waits for the open-glyph stage")
         XCTAssertFalse(coordinator.visible, "lock-only music card is removed at unlock start")
         XCTAssertTrue(space.detached.contains(musicNumber), "music panel detach is immediate")
         let unlockTask = scheduler.tasks.first(where: { $0.delay == 0.8 && !$0.cancelled })
         unlockTask?.fire()
-        XCTAssertEqual(model.lockIndicator.phase, .restoring)
-        XCTAssertTrue(model.isSessionLocked, "session stays locked while the badge retracts")
+        XCTAssertEqual(model.lockScreen.indicator.phase, .restoring)
+        XCTAssertTrue(model.lockScreen.isSessionLocked, "session stays locked while the badge retracts")
         XCTAssertFalse(model.showsMusicActivity,
                        "music must not return until the neutral base stage completes")
         XCTAssertEqual(model.visibleSize, model.notchGeometry.compact)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .hidden)
-        XCTAssertFalse(model.isSessionLocked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden)
+        XCTAssertFalse(model.lockScreen.isSessionLocked)
         XCTAssertTrue(model.showsMusicActivity, "latest music restores after the neutral stage")
         XCTAssertGreaterThan(model.visibleSize.width, model.notchGeometry.compact.width)
         coordinator.stop()
@@ -752,14 +752,14 @@ final class LockMusicCoordinatorTests: XCTestCase {
         events.deliverLocked(true)
         collapse.runNext()
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
         events.deliverSleep()
-        XCTAssertEqual(model.lockIndicator.phase, .hidden)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .hidden,
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden,
                        "a neutral completion queued before sleep must not resurrect the lock stage")
         events.deliverWake()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         coordinator.stop()
     }
 
@@ -767,17 +767,17 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
         events.deliverLocked(true)
-        XCTAssertEqual(model.lockIndicator.phase, .locking)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking)
         events.deliverLocked(false)
-        XCTAssertEqual(model.lockIndicator.phase, .hidden)
-        XCTAssertFalse(model.isSessionLocked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden)
+        XCTAssertFalse(model.lockScreen.isSessionLocked)
         collapse.runAll()
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .hidden, "old collapse completion must not resurrect the badge")
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden, "old collapse completion must not resurrect the badge")
         events.deliverLocked(true)
-        XCTAssertEqual(model.lockIndicator.phase, .locking)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locking)
         completeLockStages()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         coordinator.stop()
     }
 
@@ -795,19 +795,48 @@ final class LockMusicCoordinatorTests: XCTestCase {
         oldSleep?()
         XCTAssertEqual(sound.lockCount, 0)
         XCTAssertEqual(sound.unlockCount, 0)
-        XCTAssertTrue(model.isSessionLocked)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
         XCTAssertTrue(coordinator.visible, "old sleep/unlock callbacks must not poison the new session")
 
         events.deliverLocked(false)
-        XCTAssertTrue(model.isSessionLocked, "unlock glyph stage keeps normal content out")
+        XCTAssertTrue(model.lockScreen.isSessionLocked, "unlock glyph stage keeps normal content out")
         XCTAssertEqual(sound.unlockCount, 1, "valid new event must still work")
         XCTAssertFalse(coordinator.visible)
         scheduler.tasks.first(where: { $0.delay == 0.8 && !$0.cancelled && !$0.fired })?.fire()
-        XCTAssertTrue(model.isSessionLocked, "neutral retract stage keeps the session locked")
-        XCTAssertEqual(model.lockIndicator.phase, .restoring)
+        XCTAssertTrue(model.lockScreen.isSessionLocked, "neutral retract stage keeps the session locked")
+        XCTAssertEqual(model.lockScreen.indicator.phase, .restoring)
         geometry.completeNext()
-        XCTAssertFalse(model.isSessionLocked, "restore completion releases the normal music surface")
+        XCTAssertFalse(model.lockScreen.isSessionLocked, "restore completion releases the normal music surface")
         coordinator.stop()
+    }
+
+    func testBatteryAndPlayerWindowsReceiveOnlyTheirOwnUpdates() async {
+        sessionLocked = true
+        let display = DisplayDescriptor(id: "fixture", name: "Fixture", frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            safeAreaTop: 32, auxiliaryLeftWidth: 600, auxiliaryRightWidth: 600, menuBarHeight: 32, isBuiltIn: true)
+        let coordinator = makeCoordinator(displays: { [display] })
+        coordinator.setEnabled(true)
+        defer { coordinator.stop() }
+        await drain()
+        var battery = 0
+        var card = 0
+        let a = coordinator.informationUpdates.objectWillChange.sink { battery += 1 }
+        let b = coordinator.cardUpdates.objectWillChange.sink { card += 1 }
+        defer { a.cancel(); b.cancel() }
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 70, right: 75,
+                                     single: nil, active: true, isAirPods: true, modelUID: "2013 4c")]
+        await drain()
+        XCTAssertEqual(coordinator.informationAirPods?.battery, 70)
+        XCTAssertEqual(battery, 1)
+        XCTAssertEqual(card, 0)
+        coordinator.showsVolume.toggle()
+        XCTAssertEqual(battery, 1)
+        XCTAssertEqual(card, 1)
+        model.connection.devices[0].left = 30
+        await drain()
+        XCTAssertEqual(coordinator.informationAirPods?.battery, 30)
+        XCTAssertEqual(battery, 2)
+        XCTAssertEqual(card, 1)
     }
 
     func testInformationPublishesNilDeviceBatteryAndOffTransitions() async {
@@ -822,27 +851,27 @@ final class LockMusicCoordinatorTests: XCTestCase {
 
         var device = AudioDevice(id: "fixture", name: "AirPods", left: 70, right: 75,
                                  single: nil, active: true, isAirPods: true, modelUID: "2013 4c")
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         XCTAssertEqual(coordinator.informationAirPods?.id, "fixture")
         XCTAssertEqual(coordinator.informationAirPods?.battery, 70)
 
         device.left = 40; device.right = 45
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         XCTAssertEqual(coordinator.informationAirPods?.battery, 40, "same ID battery change must publish")
 
         device.modelUID = "2014 4c"
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         XCTAssertEqual(coordinator.informationAirPods?.modelUID, "2014 4c",
                        "same ID model change must publish")
 
-        model.devices = []
+        model.connection.devices = []
         await drain()
         XCTAssertNil(coordinator.informationAirPods)
 
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         XCTAssertEqual(coordinator.informationAirPods?.id, "fixture")
         settings.bluetoothEnabled = false
@@ -863,7 +892,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
                       "allowConnectivityWidgetWhenLocked": false], forKey: "referenceSettingsUI")
         settings.reloadPreferences()
         sessionLocked = true
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 60, right: 61,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 60, right: 61,
                                      single: nil, active: true, isAirPods: true, modelUID: "2013 4c")]
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
@@ -877,7 +906,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
 
     func testTurningOffNowPlayingHidesOnlyTheLockMusicCard() async {
         sessionLocked = true
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 60, right: 61,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 60, right: 61,
                                      single: nil, active: true, isAirPods: true, modelUID: "2013 4c")]
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
@@ -932,7 +961,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         model.settings.nowPlayingEnabled = false
         await drain()
         XCTAssertFalse(coordinator.visible)
-        XCTAssertFalse(model.lockMusicCardVisible, "fetching stops at the beginning of the exit")
+        XCTAssertFalse(model.lockScreen.musicCardVisible, "fetching stops at the beginning of the exit")
         XCTAssertTrue(coordinator.lyricsActive,
                       "the row stays alive through the card exit animation")
         fireDelay(0.85)
@@ -972,14 +1001,14 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         let device = AudioDevice(id: "fixture", name: "AirPods", left: nil, right: nil,
                                  single: nil, active: true, isAirPods: true, modelUID: "2013 4c")
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         XCTAssertEqual(coordinator.informationAirPods?.id, "fixture")
         XCTAssertNil(coordinator.informationAirPods?.battery)
-        model.devices = []
+        model.connection.devices = []
         await drain()
         XCTAssertNil(coordinator.informationAirPods)
-        model.devices = [device]
+        model.connection.devices = [device]
         await drain()
         defaults.set(["enableLockScreen": false], forKey: "referenceSettingsUI")
         settings.reloadPreferences()
@@ -996,7 +1025,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         model.settings.nowPlayingEnabled = false
         await drain()
         XCTAssertFalse(coordinator.visible)
-        XCTAssertTrue(model.isSessionLocked, "lock indicator remains independent")
+        XCTAssertTrue(model.lockScreen.isSessionLocked, "lock indicator remains independent")
         model.settings.nowPlayingEnabled = true
         await drain()
         XCTAssertTrue(coordinator.visible, "restoring global music reopens the lock card")
@@ -1019,7 +1048,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         await drain()
         XCTAssertTrue(space.denyOnce.isEmpty)
         XCTAssertTrue(coordinator.panel.isVisible, "the next notification must retry the hidden card")
-        XCTAssertTrue(model.lockMusicCardVisible)
+        XCTAssertTrue(model.lockScreen.musicCardVisible)
         fireDelay(0.032)
         XCTAssertTrue(coordinator.appeared)
         XCTAssertTrue(coordinator.lyricsActive)
@@ -1031,12 +1060,12 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         await drain()
-        XCTAssertTrue(model.lockOverlayReady)
+        XCTAssertTrue(model.lockScreen.overlayReady)
         XCTAssertTrue(space.attached.contains(724), "the dedicated lock overlay is attached")
         notch = FakeNotch(22)
         notchUpdates.send(22)
         await drain()
-        XCTAssertTrue(model.lockOverlayReady)
+        XCTAssertTrue(model.lockScreen.overlayReady)
         XCTAssertFalse(space.attached.contains(22), "primary notch is not attached while overlay owns the surface")
         coordinator.stop()
         XCTAssertTrue(space.detached.contains(724))
@@ -1044,7 +1073,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
 
     func testIndependentUnlockDetachesMusicAndInformationWindows() async {
         sessionLocked = true
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 70, right: 75,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods", left: 70, right: 75,
                                     single: nil, active: true, isAirPods: true, modelUID: "2013 4c")]
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
@@ -1059,9 +1088,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.panel.isVisible)
         XCTAssertTrue(space.detached.contains(musicNumber), "unlock must remove the music window from the owned lock Space, not merely order it out")
         XCTAssertTrue(space.detached.contains(informationNumber))
-        XCTAssertTrue(model.lockOverlayReady, "the dedicated overlay stays mounted for its unlocking animation")
+        XCTAssertTrue(model.lockScreen.overlayReady, "the dedicated overlay stays mounted for its unlocking animation")
         scheduler.tasks.first(where: { $0.delay == 0.8 && !$0.cancelled && !$0.fired })?.fire()
-        XCTAssertTrue(model.lockOverlayReady,
+        XCTAssertTrue(model.lockScreen.overlayReady,
                       "neutral animation still owns the lock overlay after the open glyph")
         geometry.completeNext()
         XCTAssertTrue(space.detached.contains(724), "neutral completion releases the lock overlay")
@@ -1072,17 +1101,17 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let coordinator = makeCoordinator()
         coordinator.setEnabled(true)
         defer { coordinator.stop() }
-        XCTAssertTrue(model.lockOverlayReady)
+        XCTAssertTrue(model.lockScreen.overlayReady)
         events.deliverLocked(false)
         fireDelay(0.8)
-        XCTAssertEqual(model.lockIndicator.phase, .restoring)
-        XCTAssertTrue(model.isSessionLocked)
-        XCTAssertTrue(model.lockOverlayReady,
+        XCTAssertEqual(model.lockScreen.indicator.phase, .restoring)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
+        XCTAssertTrue(model.lockScreen.overlayReady,
                       "neutral geometry still animates in the dedicated lock overlay")
         XCTAssertFalse(space.detached.contains(724),
                        "detach only after the neutral collapse/restore boundary finishes")
         geometry.completeNext()
-        XCTAssertFalse(model.lockOverlayReady)
+        XCTAssertFalse(model.lockScreen.overlayReady)
     }
 
     func testIndependentLockNeutralAttachesBeforeShowingBadge() {
@@ -1092,9 +1121,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         events.deliverLocked(true)
         collapse.runNext()
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
-        XCTAssertTrue(model.isSessionLocked)
-        XCTAssertTrue(model.lockOverlayReady,
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
+        XCTAssertTrue(model.lockScreen.isSessionLocked)
+        XCTAssertTrue(model.lockScreen.overlayReady,
                       "the compact-collapse stage must own the dedicated lock overlay before its badge appears")
     }
 
@@ -1104,25 +1133,25 @@ final class LockMusicCoordinatorTests: XCTestCase {
         events.deliverLocked(true)
         collapse.runNext()
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
         XCTAssertEqual(geometry.pending.count, 1)
         // Unlock before the neutral animation completes; the pending callback
         // must not resurrect a badge on a later dispatch.
         events.deliverLocked(false)
-        XCTAssertEqual(model.lockIndicator.phase, .hidden)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .hidden)
-        XCTAssertFalse(model.isSessionLocked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .hidden)
+        XCTAssertFalse(model.lockScreen.isSessionLocked)
         // A fresh lock creates a fresh completion; completing it once advances
         // exactly once, and a second completion has no pending target.
         events.deliverLocked(true)
         collapse.runNext()
         fireDelay(0)
-        XCTAssertEqual(model.lockIndicator.phase, .neutralizing)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .neutralizing)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         geometry.completeNext()
-        XCTAssertEqual(model.lockIndicator.phase, .locked)
+        XCTAssertEqual(model.lockScreen.indicator.phase, .locked)
         coordinator.stop()
     }
 
@@ -1133,9 +1162,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         await drain()
-        XCTAssertFalse(model.lockNotchMounted)
+        XCTAssertFalse(model.lockScreen.notchMounted)
         XCTAssertFalse(coordinator.panel.isVisible)
-        XCTAssertFalse(model.lockMusicCardVisible)
+        XCTAssertFalse(model.lockScreen.musicCardVisible)
         coordinator.stop()
     }
 
@@ -1147,7 +1176,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
             safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
         let coordinator = makeCoordinator(displays: { [display] })
         var demand: [Bool] = []
-        let changes = model.$lockMusicCardVisible.dropFirst().sink { demand.append($0) }
+        let changes = model.lockScreen.$musicCardVisible.dropFirst().sink { demand.append($0) }
         defer { changes.cancel(); coordinator.stop() }
         coordinator.setEnabled(true)
         fireDelay(0.032)
@@ -1193,24 +1222,24 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         defer { coordinator.stop() }
         fireDelay(0.032)
-        XCTAssertTrue(model.lockMusicCardVisible)
+        XCTAssertTrue(model.lockScreen.musicCardVisible)
         XCTAssertTrue(coordinator.lyricsActive)
 
         screens.value = []
         events.onScreensChanged?()
         XCTAssertFalse(coordinator.panel.isVisible)
-        XCTAssertFalse(model.lockMusicCardVisible)
+        XCTAssertFalse(model.lockScreen.musicCardVisible)
         XCTAssertFalse(coordinator.lyricsActive)
 
         screens.value = [display]
         events.onScreensChanged?()
         XCTAssertTrue(coordinator.panel.isVisible)
-        XCTAssertTrue(model.lockMusicCardVisible)
+        XCTAssertTrue(model.lockScreen.musicCardVisible)
         XCTAssertTrue(coordinator.lyricsActive)
         XCTAssertTrue(coordinator.appeared)
         XCTAssertEqual(scheduler.tasks.filter { $0.delay == 0.032 }.count, 1)
         events.deliverLocked(false)
-        XCTAssertFalse(model.lockMusicCardVisible)
+        XCTAssertFalse(model.lockScreen.musicCardVisible)
     }
 
     func testOverlayFailureKeepsPrimaryFallbackVisible() async {
@@ -1220,8 +1249,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         await drain()
-        XCTAssertFalse(model.lockOverlayReady)
-        XCTAssertTrue(model.lockNotchMounted, "primary remains the known fallback when overlay migration fails")
+        XCTAssertFalse(model.lockScreen.overlayReady)
+        XCTAssertTrue(model.lockScreen.notchMounted, "primary remains the known fallback when overlay migration fails")
         XCTAssertTrue(space.attached.contains(11))
         coordinator.stop()
     }
@@ -1237,8 +1266,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.refresh()
         XCTAssertEqual(factory.windows.count, preparedCount,
             "fallback must stay stable instead of allocating/closing a new window on each media refresh")
-        XCTAssertFalse(model.lockOverlayReady)
-        XCTAssertTrue(model.lockNotchMounted)
+        XCTAssertFalse(model.lockScreen.overlayReady)
+        XCTAssertTrue(model.lockScreen.notchMounted)
         coordinator.stop()
     }
 
@@ -1256,7 +1285,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
                       "the primary notch is moved into the owned Space only")
         XCTAssertFalse(space.attached.contains(11),
                        "the ordinary desktop membership is not re-added, so the panel cannot ride the lock zoom")
-        XCTAssertTrue(model.lockNotchMounted)
+        XCTAssertTrue(model.lockScreen.notchMounted)
         coordinator.stop()
     }
 
@@ -1270,7 +1299,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertTrue(space.exclusiveCalls.contains(11))
         XCTAssertTrue(space.attached.contains(11),
                       "the known-visible add-only membership remains the fallback")
-        XCTAssertTrue(model.lockNotchMounted)
+        XCTAssertTrue(model.lockScreen.notchMounted)
         coordinator.stop()
     }
 
@@ -1281,10 +1310,10 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         await drain()
-        XCTAssertFalse(model.lockOverlayReady)
+        XCTAssertFalse(model.lockScreen.overlayReady)
         XCTAssertTrue(space.exclusiveCalls.contains(724),
                       "the overlay attempts the owned-Space-only mount, including empty membership")
-        XCTAssertTrue(model.lockNotchMounted, "primary stays visible when the overlay is refused")
+        XCTAssertTrue(model.lockScreen.notchMounted, "primary stays visible when the overlay is refused")
         coordinator.stop()
     }
 
@@ -1294,14 +1323,14 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         events.deliverLocked(true)
         await drain()
-        XCTAssertTrue(model.lockOverlayReady || model.lockNotchMounted)
+        XCTAssertTrue(model.lockScreen.overlayReady || model.lockScreen.notchMounted)
         let panelBeforeStop = coordinator.panel
         coordinator.setEnabled(false)
         await drain()
         XCTAssertFalse(coordinator.enabled)
         XCTAssertFalse(panelBeforeStop?.isVisible ?? false)
-        XCTAssertFalse(model.lockOverlayReady)
-        XCTAssertFalse(model.lockNotchMounted)
+        XCTAssertFalse(model.lockScreen.overlayReady)
+        XCTAssertFalse(model.lockScreen.notchMounted)
         XCTAssertTrue(space.detached.contains(724),
                       "the isolated lock surface is released when the master switch goes off")
         coordinator.setEnabled(true)

@@ -2,13 +2,26 @@ import AppKit
 import QuartzCore
 import SwiftUI
 import ReferenceCore
+import Synchronization
 
 /// Native, text-only part of the recovered marquee. Title badges and the
 /// centered-layout alignment spring are not implemented by this component.
 struct MarqueeLabel: NSViewRepresentable {
-    var text: String
-    var size: CGFloat
-    var weight: NSFont.Weight
+    struct Row {
+        let text: String
+        let size: CGFloat
+        let weight: NSFont.Weight
+        let measured: CGSize
+
+        init(_ text: String, size: CGFloat, weight: NSFont.Weight) {
+            self.text = text
+            self.size = size
+            self.weight = weight
+            measured = MarqueeLabel.measure(text, size: size, weight: weight)
+        }
+    }
+
+    let row: Row
     var color: NSColor
     var longestTextWidth: CGFloat
     var active: Bool = true
@@ -22,11 +35,11 @@ struct MarqueeLabel: NSViewRepresentable {
     func makeNSView(context:Context)->MarqueeLabelView { MarqueeLabelView(frame:.zero) }
     func updateNSView(_ view:MarqueeLabelView,context:Context) {
         view.onDoubleClick = onDoubleClick
-        view.configure(text:text,size:size,weight:weight,color:color,longestWidth:longestTextWidth,reduceMotion:reduceMotion,active:active,paused:paused,cycleStart:cycleStart)
+        view.configure(text:row.text,size:row.size,weight:row.weight,color:color,longestWidth:longestTextWidth,
+                       reduceMotion:reduceMotion,active:active,paused:paused,cycleStart:cycleStart,measured:row.measured)
     }
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:MarqueeLabelView,context:Context)->CGSize? {
-        let measured = Self.measure(text,size:size,weight:weight)
-        return CGSize(width:proposal.width ?? measured.width+4.5,height:measured.height)
+        CGSize(width:proposal.width ?? row.measured.width+4.5,height:row.measured.height)
     }
     static func dismantleNSView(_ view:MarqueeLabelView,coordinator:()) {
         view.onDoubleClick = nil
@@ -37,7 +50,7 @@ struct MarqueeLabel: NSViewRepresentable {
 /// Bounded shared cache for the exact NSString/font/kern measurement used by
 /// the marquee. The cache is thread-safe because the existing nonisolated
 /// metrics helper also calls `measure`; the measured formula is unchanged.
-final class MarqueeMeasurementCache: @unchecked Sendable {
+final class MarqueeMeasurementCache: Sendable {
     static let shared = MarqueeMeasurementCache()
     static let capacity = 128
 
@@ -47,50 +60,47 @@ final class MarqueeMeasurementCache: @unchecked Sendable {
         let weight: Double
     }
 
-    private let lock = NSLock()
-    private var entries: [Key: CGSize] = [:]
-    private var order: [Key] = []
-    private(set) var hits = 0
-    private(set) var misses = 0
-
-    var count: Int {
-        lock.lock(); defer { lock.unlock() }
-        return entries.count
+    private struct State {
+        var entries: [Key: CGSize] = [:]
+        var order: [Key] = []
+        var hits = 0
+        var misses = 0
     }
+    private let cache = Mutex(State())
+
+    var hits: Int { cache.withLock { $0.hits } }
+    var misses: Int { cache.withLock { $0.misses } }
+    var count: Int { cache.withLock { $0.entries.count } }
 
     func size(text: String, size: CGFloat, weight: NSFont.Weight) -> CGSize {
         let key = Key(text: text, size: Double(size), weight: Double(weight.rawValue))
-        lock.lock()
-        if let value = entries[key] {
-            hits += 1
-            lock.unlock()
+        let cached = cache.withLock { state -> CGSize? in
+            guard let value = state.entries[key] else {
+                state.misses += 1
+                return nil
+            }
+            state.hits += 1
             return value
         }
-        misses += 1
-        lock.unlock()
+        if let cached { return cached }
         let value = (text as NSString).size(withAttributes: [
             .font: NSFont.systemFont(ofSize: size, weight: weight),
             .kern: 0.05
         ])
-        lock.lock()
-        if entries[key] == nil {
-            entries[key] = value
-            order.append(key)
-            if order.count > Self.capacity {
-                let old = order.removeFirst()
-                entries.removeValue(forKey: old)
+        cache.withLock { state in
+            guard state.entries[key] == nil else { return }
+            state.entries[key] = value
+            state.order.append(key)
+            if state.order.count > Self.capacity {
+                let old = state.order.removeFirst()
+                state.entries.removeValue(forKey: old)
             }
         }
-        lock.unlock()
         return value
     }
 
     func resetForTesting() {
-        lock.lock(); defer { lock.unlock() }
-        entries.removeAll()
-        order.removeAll()
-        hits = 0
-        misses = 0
+        cache.withLock { $0 = State() }
     }
 }
 
@@ -107,6 +117,9 @@ final class MarqueeLabelView: NSView {
     private var text = ""
     private var size:CGFloat = 13.5
     private var weight:NSFont.Weight = .semibold
+    // A native view can be sized before its first SwiftUI update. Once configured,
+    // the pair's measurement survives proposal, viewport, clock and color changes.
+    private lazy var measured = MarqueeLabel.measure(text, size: size, weight: weight)
     private var textColor = NSColor.white
     private var longestWidth:CGFloat = 0
     private var reduceMotion = false
@@ -118,8 +131,7 @@ final class MarqueeLabelView: NSView {
     private var lastScale:CGFloat = -1
     override var isFlipped:Bool { true }
     override var intrinsicContentSize:NSSize {
-        let measured = MarqueeLabel.measure(text,size:size,weight:weight)
-        return NSSize(width:measured.width+4.5,height:measured.height)
+        NSSize(width:measured.width+4.5,height:measured.height)
     }
     override init(frame:NSRect) {
         super.init(frame:frame)
@@ -135,12 +147,14 @@ final class MarqueeLabelView: NSView {
     }
     required init?(coder:NSCoder) { fatalError("init(coder:) is not supported") }
     func configure(text:String,size:CGFloat,weight:NSFont.Weight,color:NSColor,longestWidth:CGFloat,reduceMotion:Bool,
-                   active:Bool = true,paused:Bool = false,cycleStart:CFTimeInterval = 0) {
-        let geometryChanged = self.text != text || self.size != size || self.weight != weight
-            || self.longestWidth != longestWidth
+                   active:Bool = true,paused:Bool = false,cycleStart:CFTimeInterval = 0,measured:CGSize? = nil) {
+        let textChanged = self.text != text || self.size != size || self.weight != weight
+        let geometryChanged = textChanged || self.longestWidth != longestWidth
         let timingChanged = self.reduceMotion != reduceMotion || self.active != active || self.cycleStart != cycleStart
         let pauseChanged = self.paused != paused
         let colorChanged = !textColor.isEqual(color)
+        if let measured { self.measured = measured }
+        else if textChanged { self.measured = MarqueeLabel.measure(text, size: size, weight: weight) }
         guard geometryChanged || timingChanged || colorChanged || pauseChanged else { return }
         self.text=text;self.size=size;self.weight=weight;self.textColor=color
         self.longestWidth=longestWidth;self.reduceMotion=reduceMotion
@@ -185,19 +199,17 @@ final class MarqueeLabelView: NSView {
         let scale=window?.backingScaleFactor ?? 2
         CATransaction.begin();CATransaction.setDisableActions(true)
         content.frame=bounds;gradient.frame=bounds;gradient.contentsScale=scale
-        let overflows = MarqueeMetrics(textWidth:MarqueeLabel.measure(text,size:size,weight:weight).width,
-            viewportWidth:bounds.width,longestTextWidth:longestWidth).overflows
+        let metrics = MarqueeMetrics(textWidth:measured.width,viewportWidth:bounds.width,longestTextWidth:longestWidth)
+        let overflows = metrics.overflows
         // 100333abc rebuilds at an overflow boundary, not for every width change.
         if needsRebuild || overflows != lastOverflow || scale != lastScale {
-            rebuild(scale:scale,restartClock:!needsRebuild && overflows != lastOverflow)
+            rebuild(metrics:metrics,scale:scale,restartClock:!needsRebuild && overflows != lastOverflow)
             needsRebuild=false;lastScale=scale;lastOverflow=overflows
         }
         CATransaction.commit()
     }
-    private func rebuild(scale:CGFloat,restartClock:Bool = false) {
+    private func rebuild(metrics:MarqueeMetrics,scale:CGFloat,restartClock:Bool = false) {
         stop();content.sublayers?.forEach { $0.removeFromSuperlayer() }
-        let measured=MarqueeLabel.measure(text,size:size,weight:weight)
-        let metrics=MarqueeMetrics(textWidth:measured.width,viewportWidth:bounds.width,longestTextWidth:longestWidth)
         content.mask=metrics.overflows ? gradient:nil
         let attributed=attributedText
         let count=metrics.overflows && !reduceMotion && active && window != nil ? 2:1
@@ -258,15 +270,13 @@ struct MusicMarqueePair: View {
     var onDoubleClick: (() -> Void)? = nil
     @State private var cycleStart = CACurrentMediaTime()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var longestWidth:CGFloat {
-        max(MarqueeLabel.measure(title,size:13.5,weight:.semibold).width,
-            MarqueeLabel.measure(artist,size:13,weight:.medium).width)
-    }
     var body:some View {
-        let longest = longestWidth
+        let titleRow = MarqueeLabel.Row(title, size: 13.5, weight: .semibold)
+        let artistRow = MarqueeLabel.Row(artist, size: 13, weight: .medium)
+        let longest = max(titleRow.measured.width, artistRow.measured.width)
         VStack(alignment:.leading,spacing:0.5) {
-            MarqueeLabel(text:title,size:13.5,weight:.semibold,color:.white,longestTextWidth:longest,active:active,cycleStart:cycleStart,onDoubleClick:onDoubleClick)
-            MarqueeLabel(text:artist,size:13,weight:.medium,color:artistColor,longestTextWidth:longest,active:active,cycleStart:cycleStart,onDoubleClick:onDoubleClick)
+            MarqueeLabel(row:titleRow,color:.white,longestTextWidth:longest,active:active,cycleStart:cycleStart,onDoubleClick:onDoubleClick)
+            MarqueeLabel(row:artistRow,color:artistColor,longestTextWidth:longest,active:active,cycleStart:cycleStart,onDoubleClick:onDoubleClick)
         }.onChange(of:active) { _,value in
             if value { cycleStart=CACurrentMediaTime() }
         }.onChange(of:reduceMotion) { _,value in

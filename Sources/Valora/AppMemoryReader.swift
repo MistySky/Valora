@@ -3,10 +3,11 @@
 import AppKit
 import Darwin
 import Foundation
+import Synchronization
 
 /// Abstraction over the process sampler so `SystemMonitor` can be unit-tested
 /// with a gated double that controls exactly when a sample completes.
-protocol AppMemoryReading: AnyObject {
+protocol AppMemoryReading: AnyObject, Sendable {
     func runningApplications() -> [AppMemoryReader.AppDescriptor]
     func sample(applications: [AppMemoryReader.AppDescriptor]) -> AppMemoryReader.SampleResult
     func purge()
@@ -57,22 +58,18 @@ final class AppMemoryReader: AppMemoryReading {
         var state: SystemMonitor.ApplicationState
     }
 
-    private var iconCache: [String: NSImage] = [:]
-    private let cacheLock = NSLock()
-    private var cacheEvictions = 0
+    private struct IconCache {
+        var entries: [String: NSImage] = [:]
+        var evictions = 0
+    }
+    private let icons = Mutex(IconCache())
 
     /// Bounded process-icon cache. A menu-bar session can encounter many
     /// launch/quit cycles; cache entries are a temporary rendering aid, not
     /// persistent state. Keep a hard bound and clear on overflow/cache trim.
     static let iconCacheLimit = 128
-    var iconCacheCount: Int {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        return iconCache.count
-    }
-    var iconCacheEvictionCount: Int {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        return cacheEvictions
-    }
+    var iconCacheCount: Int { icons.withLock { $0.entries.count } }
+    var iconCacheEvictionCount: Int { icons.withLock { $0.evictions } }
 
     // MARK: - Application discovery (main thread)
 
@@ -195,9 +192,7 @@ final class AppMemoryReader: AppMemoryReading {
     // MARK: - Cache
 
     func purge() {
-        cacheLock.lock()
-        iconCache.removeAll()
-        cacheLock.unlock()
+        icons.withLock { $0.entries.removeAll() }
     }
 
     /// Called when the panel closes: drop the temporary sampling buffer.
@@ -211,21 +206,16 @@ final class AppMemoryReader: AppMemoryReading {
     /// helper (for example ChatGPTHelper inside ChatGPT Classic) reports a
     /// generic "exec" icon, and using it would stick to the aggregated row.
     private func cachedIcon(forRoot root: String) -> NSImage? {
-        cacheLock.lock()
-        if let cached = iconCache[root] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
+        if let cached = icons.withLock({ $0.entries[root] }) { return cached }
         let source = NSWorkspace.shared.icon(forFile: root)
         let resized = Self.downsampled(source, pointSize: 20) ?? source
-        cacheLock.lock()
-        if iconCache.count >= Self.iconCacheLimit, iconCache[root] == nil {
-            iconCache.removeAll(keepingCapacity: true)
-            cacheEvictions += 1
+        icons.withLock { cache in
+            if cache.entries.count >= Self.iconCacheLimit, cache.entries[root] == nil {
+                cache.entries.removeAll(keepingCapacity: true)
+                cache.evictions += 1
+            }
+            cache.entries[root] = resized
         }
-        iconCache[root] = resized
-        cacheLock.unlock()
         return resized
     }
 

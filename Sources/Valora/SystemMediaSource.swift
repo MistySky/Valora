@@ -1,25 +1,63 @@
 import Foundation
 import ReferenceCore
+import Synchronization
+
+/// One ordered delivery. A missing byte count means the source omitted the
+/// cover. Even a zero-length payload is a decode attempt that can clear it.
+struct MediaFrame: Sendable {
+    let snapshot: SystemMediaSnapshot
+    let receivedAt: Date
+    let artwork: PreparedArtwork?
+    let artworkByteCount: Int?
+
+    /// Owned by a single stream. Never carry an image across an empty event
+    /// or a track change. The delivered snapshot drops its encoded Data.
+    struct Builder {
+        private var cached: (track: String, digest: SystemMediaSnapshot.ArtworkDigest,
+                             artwork: PreparedArtwork)?
+
+        mutating func frame(for snapshot: SystemMediaSnapshot?,
+                            receivedAt: Date = Date(),
+                            prepare: (Data) -> PreparedArtwork? = PreparedArtwork.prepare) -> MediaFrame? {
+            guard let snapshot else { cached = nil; return nil }
+            if cached?.track != snapshot.identity { cached = nil }
+            let artwork: PreparedArtwork?
+            if let data = snapshot.artwork, let digest = snapshot.artworkDigest {
+                if let cached, cached.digest == digest {
+                    artwork = cached.artwork
+                } else {
+                    artwork = prepare(data)
+                    cached = artwork.map { (snapshot.identity, digest, $0) }
+                }
+            } else {
+                artwork = nil
+            }
+            return MediaFrame(snapshot: snapshot.withoutArtwork(), receivedAt: receivedAt, artwork: artwork,
+                              artworkByteCount: snapshot.artwork?.count)
+        }
+    }
+}
+
+typealias MediaFrameHandler = @MainActor (MediaFrame?) -> Void
 
 /// Runs the bundled, source-built Perl + MediaRemote adapter. It reads the
 /// system Now Playing session, not an app UI. The helper is scoped to this
 /// application lifetime; no daemon or launch agent is installed.
 ///
-/// Swift 6 note: this type crosses main-thread and pipe-reader/command-queue
-/// boundaries, so it is explicitly `@unchecked Sendable`. Invariants:
-/// - `process` is only mutated on the main actor (`start`, `stop`, and main-hop
-///   callbacks), and is read read-only by `deinit`.
-/// - `epoch` is lock-guarded and is the only cross-thread cancellation token.
-/// - The pipe reader only touches its local `task`, `output` and `buffer`.
-/// - `run(_:)` creates its own Process per invocation on the command queue.
-/// Callbacks are delivered on the main actor.
-final class SystemMediaSource: @unchecked Sendable {
-    var onSnapshot: (@MainActor (SystemMediaSnapshot?) -> Void)?
-    var onError: (@MainActor (String) -> Void)?
+/// The main actor owns the stream process and callbacks. The reader and
+/// command queues only share a cancellation token with that actor. Each
+/// command has a separate process and timeout on the command path.
+final class SystemMediaSource: Sendable {
+    @MainActor private var onFrame: MediaFrameHandler?
+    @MainActor var onError: (@MainActor (String) -> Void)?
 
-    private var process: Process?
-    private let epochLock = NSLock()
-    private var epoch = UUID()
+    @MainActor
+    func setFrameHandler(_ handler: MediaFrameHandler?) {
+        onFrame = handler
+    }
+
+    @MainActor private var process: Process?
+    private let epoch = Mutex(UUID())
     private let reader = DispatchQueue(label: "valora.system-media.stream")
     private let commands = DispatchQueue(label: "valora.system-media.commands")
 
@@ -31,17 +69,15 @@ final class SystemMediaSource: @unchecked Sendable {
     }
 
     private func currentEpoch() -> UUID {
-        epochLock.lock(); defer { epochLock.unlock() }
-        return epoch
+        epoch.withLock { $0 }
     }
     private func beginEpoch() -> UUID {
         let value = UUID()
-        epochLock.lock(); epoch = value; epochLock.unlock()
+        epoch.withLock { $0 = value }
         return value
     }
     private func isCurrent(_ token: UUID) -> Bool {
-        epochLock.lock(); defer { epochLock.unlock() }
-        return epoch == token
+        currentEpoch() == token
     }
 
     private func makeProcess(_ arguments: [String]) throws -> Process {
@@ -120,6 +156,22 @@ final class SystemMediaSource: @unchecked Sendable {
         return exceededLimit ? .bufferLimit : .eof
     }
 
+    /// Keep preparation inside the read's autorelease pool. Serial preparation
+    /// guarantees that progress and errors cannot overtake a cover change.
+    static func readFrames(
+        readChunk: () -> Data,
+        didExceedLimit: () -> Void = {},
+        isCurrent: () -> Bool = { true },
+        prepare: (Data) -> PreparedArtwork? = PreparedArtwork.prepare,
+        emit: (MediaFrame?) -> Void
+    ) {
+        var builder = MediaFrame.Builder()
+        _ = readStream(readChunk: readChunk, didExceedLimit: didExceedLimit) { snapshot in
+            guard isCurrent() else { return }
+            emit(builder.frame(for: snapshot, prepare: prepare))
+        }
+    }
+
     @MainActor
     func start() {
         guard process == nil else { return }
@@ -131,18 +183,17 @@ final class SystemMediaSource: @unchecked Sendable {
             process = task
             try task.run()
             reader.async { [weak self] in
-                // The pipe can block until deinit terminates the adapter. Only
-                // acquire the owner for each main-thread delivery.
-                _ = Self.readStream(
+                // Never retain the owner across a blocking read. Stop or
+                // deinit may need to terminate the adapter to unblock it.
+                Self.readFrames(
                     readChunk: { output.fileHandleForReading.availableData },
                     didExceedLimit: { task.terminate() },
-                    emit: { snapshot in
-                        // The main-hop closure owns the snapshot strongly; the
-                        // reader's per-iteration pool may drain immediately.
+                    isCurrent: { self?.isCurrent(token) == true },
+                    emit: { frame in
                         DispatchQueue.main.async { [weak self] in
                             MainActor.assumeIsolated {
                                 guard let self, self.isCurrent(token) else { return }
-                                self.onSnapshot?(snapshot)
+                                self.onFrame?(frame)
                             }
                         }
                     }
@@ -205,21 +256,12 @@ final class SystemMediaSource: @unchecked Sendable {
         }
     }
 
-    /// Box the Process so the timeout closure can terminate it. NSTask's
-    /// `terminate()` is documented as safe to call; the box only provides the
-    /// Sendable boundary required by Swift 6 for `DispatchWorkItem`.
-    private final class ProcessBox: @unchecked Sendable {
-        let process: Process
-        init(_ process: Process) { self.process = process }
-    }
-
     private func run(_ arguments: [String]) throws -> Data {
         let task = try makeProcess(arguments)
         let pipe = Pipe()
         task.standardOutput = pipe
         try task.run()
-        let box = ProcessBox(task)
-        let timeout = DispatchWorkItem { if box.process.isRunning { box.process.terminate() } }
+        let timeout = DispatchWorkItem { @Sendable in if task.isRunning { task.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 4, execute: timeout)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()

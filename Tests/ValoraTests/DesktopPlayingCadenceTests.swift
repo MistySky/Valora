@@ -72,7 +72,7 @@ final class DesktopPlayingCadenceTests: XCTestCase {
         defer { UserDefaults().removePersistentDomain(forName: suite) }
         withExtendedLifetime(model) {
             controller.start()
-            model.lockMusicCardVisible = true
+            model.lockScreen.musicCardVisible = true
             var values: [Double] = []
             let token = model.progress.$snapshot.map(\.elapsed).dropFirst().sink { values.append($0) }
             for _ in 0..<4 { scheduler.fire() }
@@ -86,7 +86,7 @@ final class DesktopPlayingCadenceTests: XCTestCase {
         let (model, controller, scheduler, suite) = make()
         defer { controller.stop(); UserDefaults().removePersistentDomain(forName: suite) }
         controller.start()
-        model.lockMusicCardVisible = true
+        model.lockScreen.musicCardVisible = true
         var asleep = false
         var probes = 0
         controller.refreshDisplayPower = { [weak controller] in
@@ -103,8 +103,8 @@ final class DesktopPlayingCadenceTests: XCTestCase {
         XCTAssertEqual(samples.count, 4)
         asleep = true
         for _ in 0..<4 { scheduler.fire() }
-        model.lockMusicCardVisible = false
-        model.lockMusicCardVisible = true
+        model.lockScreen.musicCardVisible = false
+        model.lockScreen.musicCardVisible = true
         XCTAssertEqual(probes, 5)
         XCTAssertEqual(samples.count, 4)
 

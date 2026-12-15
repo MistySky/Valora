@@ -53,14 +53,14 @@ final class MediaControllerRecoveryTests: XCTestCase {
         controller.start()
         XCTAssertEqual(fake.startCount, 1)
         XCTAssertEqual(model.title, "暂无播放")
-        XCTAssertNotNil(model.mediaError)
+        XCTAssertNotNil(model.playbackSource.error)
 
         fake.snapshot = snapshot()
         controller.refresh()
         XCTAssertEqual(fake.startCount, 2)
         XCTAssertEqual(model.title, "Track")
-        XCTAssertTrue(model.mediaCanControl)
-        XCTAssertNil(model.mediaError)
+        XCTAssertTrue(model.playbackSource.canControl)
+        XCTAssertNil(model.playbackSource.error)
     }
 
     func testRunningStreamExitRecoversThroughExistingRefresh() {
@@ -71,13 +71,13 @@ final class MediaControllerRecoveryTests: XCTestCase {
 
         fake.exitStream()
         XCTAssertEqual(model.title, "暂无播放")
-        XCTAssertNotNil(model.mediaError)
+        XCTAssertNotNil(model.playbackSource.error)
 
         fake.snapshot = snapshot(title: "After")
         controller.refresh()
         XCTAssertEqual(fake.startCount, 2)
         XCTAssertEqual(model.title, "After")
-        XCTAssertTrue(model.mediaCanControl)
+        XCTAssertTrue(model.playbackSource.canControl)
     }
 
     func testFailureRetryIsRateLimitedAndNotAReentrantLoop() {
@@ -146,10 +146,10 @@ final class MediaControllerRecoveryTests: XCTestCase {
         fake.snapshot = snapshot()
         controller.start()
         model.media = controller
-        XCTAssertTrue(model.mediaCanControl)
-        model.media.command(2)
-        model.media.command(4)
-        model.media.command(5)
+        XCTAssertTrue(model.playbackSource.canControl)
+        model.send(.playPause)
+        model.send(.next)
+        model.send(.previous)
         XCTAssertEqual(fake.performances.suffix(3), [
             ["send", "2"], ["send", "4"], ["send", "5"]
         ])
@@ -177,7 +177,7 @@ final class MediaControllerRecoveryTests: XCTestCase {
         let before = fake.performances.count
 
         model.duration = 1e308
-        model.mediaCanSeek = true
+        model.playbackSource.canSeek = true
         controller.seek(1e300)
         XCTAssertEqual(fake.performances.count, before)
 

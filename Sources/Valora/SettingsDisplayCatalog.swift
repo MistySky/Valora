@@ -49,9 +49,18 @@ enum SettingsDisplayCatalog {
     }
 
     static func selectedScreens(_ selection: String) -> [NSScreen] {
-        let screens = NSScreen.screens
-        guard let chosen = target(selection, in: screens.map(DisplayDescriptor.init(screen:))) else { return [] }
-        return screens.filter { DisplayDescriptor(screen: $0).id == chosen.id }
+        selectedScreens(selection, in: NSScreen.screens, describe: DisplayDescriptor.init(screen:))
+    }
+
+    static func selectedScreens<Screen>(_ selection: String, in screens: [Screen],
+                                        describe: (Screen) -> DisplayDescriptor) -> [Screen] {
+        // Read AppKit geometry and display activity once per screen. Rebuild
+        // on every refresh so a reconnect or a main display change is immediate.
+        let displays = screens.map(describe)
+        guard let chosen = target(selection, in: displays) else { return [] }
+        return zip(screens, displays).compactMap { screen, display in
+            display.id == chosen.id ? screen : nil
+        }
     }
 
     static func symbol(for selection: String) -> String {

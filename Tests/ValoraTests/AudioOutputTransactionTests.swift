@@ -1,5 +1,8 @@
+import AppKit
 import Combine
 import Foundation
+import Observation
+import SwiftUI
 import XCTest
 @testable import Valora
 
@@ -92,11 +95,12 @@ final class AudioOutputTransactionTests: XCTestCase {
         weak var retired: AudioOutputController?
         do {
             let model = AppModel(settings: RevivalSettings(defaults: defaults))
-            model.audio = AudioOutputController(model, volumeWriter: { device.writeLevel($0, $1) },
+            let audio = AudioOutputController(model, volumeWriter: { device.writeLevel($0, $1) },
                 muteWriter: { device.writeMute($0, $1) }, scheduler: device, readOutput: { device.snapshot() })
-            retired = model.audio
-            model.audio.start()
-            model.audio.setVolume(0.6, expectedUID: "a")
+            model.audio = audio
+            retired = audio
+            audio.start()
+            model.setVolume(0.6, expectedUID: "a")
             pending = try device.next()
             XCTAssertFalse(pending.cancelled)
             withExtendedLifetime(model) {}
@@ -109,29 +113,121 @@ final class AudioOutputTransactionTests: XCTestCase {
         XCTAssertEqual(device.reads, 1)
     }
 
+    func testSliderAndDeviceFeedbackDoNotInvalidateUnrelatedViews() throws {
+        try withDevice { device, model, audio in
+            var globalUpdates = 0
+            let token = model.objectWillChange.sink { globalUpdates += 1 }
+            defer { token.cancel() }
+            audio.setVolume(0.55, expectedUID: "a")
+            try device.next().fire()
+            try device.next().fire()
+            device.level = 0.7
+            audio.refresh()
+            audio.toggleMute()
+            XCTAssertEqual(model.output.volume, 0.7)
+            XCTAssertTrue(model.output.muted)
+            XCTAssertEqual(globalUpdates, 0)
+            model.showsOutputVolume = true
+            XCTAssertEqual(globalUpdates, 1, "expansion still changes player geometry")
+        }
+    }
+
+    // Observation callbacks are one-shot. Register again at each boundary so
+    // a duplicate write or delayed readback cannot hide behind an earlier one.
+    @MainActor
+    private final class Change {
+        private(set) var fired = false
+        init(_ read: () -> Void) {
+            withObservationTracking(read) {
+                MainActor.assumeIsolated { self.fired = true }
+            }
+        }
+    }
+
     func testSliderPublishesOneConsistentStateAndSkipsIdenticalFeedback() throws {
         try withDevice { device, model, audio in
-            var outputs: [AudioOutputState] = []
-            let changes = model.$output.dropFirst().sink { outputs.append($0) }
-            defer { changes.cancel() }
+            let route = Change { _ = model.audioOutputStore.route }
+            let slider = Change { _ = model.output }
             audio.setVolume(0.55, expectedUID: "a")
-            XCTAssertEqual(outputs, [model.output])
+            XCTAssertTrue(slider.fired)
+            XCTAssertEqual(model.output.volume, 0.55)
             XCTAssertFalse(model.output.muted)
+            let duplicate = Change { _ = model.output }
             let old = try device.next()
             audio.setVolume(0.55, expectedUID: "a")
-            XCTAssertEqual(outputs.count, 1)
+            XCTAssertFalse(duplicate.fired)
             XCTAssertTrue(old.cancelled, "identical feedback must still replace the pending write")
             try device.next().fire()
             XCTAssertEqual(device.writes, [.level("a", 0.55), .mute("a", false)])
             try device.next().fire()
-            XCTAssertEqual(outputs.count, 1)
+            XCTAssertFalse(duplicate.fired)
+            XCTAssertFalse(route.fired)
+        }
+    }
+
+    func testMountedVolumeRowReflectsLocalAndDeviceChangesWithoutGlobalUpdates() throws {
+        try withDevice { device, model, audio in
+            model.audio = audio
+            let row = OutputVolumeView(model: model).frame(width: 260, height: 24).background(.black)
+            let renderer = ImageRenderer(content: row)
+            renderer.scale = 1
+            @MainActor func track(_ x: Int) throws -> CGFloat {
+                let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+                XCTAssertEqual(image.pixelsWide, 260)
+                XCTAssertEqual(image.pixelsHigh, 24)
+                return try XCTUnwrap(image.colorAt(x: x, y: 12)?.usingColorSpace(.sRGB)).redComponent
+            }
+            // ImageRenderer caches its previous frame until SwiftUI processes
+            // the observation. Wait for invalidation, with no fixed frame delay.
+            @MainActor func update(_ change: () -> Void) {
+                let invalidated = expectation(description: "volume row invalidated")
+                let observation = renderer.objectWillChange.first().sink { invalidated.fulfill() }
+                defer { observation.cancel() }
+                change()
+                wait(for: [invalidated], timeout: 1)
+            }
+            let empty = try track(130)
+            let token = model.objectWillChange.sink { XCTFail("Slider feedback escaped into AppModel") }
+            defer { token.cancel() }
+            update { audio.setVolume(0.75, expectedUID: "a") }
+            XCTAssertGreaterThan(try track(130), empty + 0.1)
+            XCTAssertEqual(try track(210), empty, accuracy: 0.03)
+            try device.next().fire()
+            try device.next().fire()
+            device.level = 0.25
+            update { audio.refresh() }
+            XCTAssertEqual(try track(130), empty, accuracy: 0.03)
+            XCTAssertGreaterThan(try track(60), empty + 0.1)
+        }
+    }
+
+    func testRouteUpdatesOnSameNameDeviceReplacementAndLateModelIdentification() throws {
+        try withDevice { _, model, _ in
+            let initial = model.audioOutputStore.route
+            let device = Change { _ = model.audioOutputStore.route }
+            let slider = Change { _ = model.output }
+            model.output.uid = "other"
+            XCTAssertTrue(device.fired)
+            XCTAssertTrue(slider.fired)
+            XCTAssertEqual(model.audioOutputStore.route.name, initial.name)
+            XCTAssertEqual(model.audioOutputStore.route.uid, "other")
+
+            let icon = Change { _ = model.audioOutputStore.route }
+            model.output.modelUID = "2014 4c"
+            XCTAssertTrue(icon.fired)
+            XCTAssertEqual(model.audioOutputStore.route.symbol, "airpods.pro")
+            let sameIcon = Change { _ = model.audioOutputStore.route }
+            let controls = Change { _ = model.output }
+            model.output.canSetVolume = false
+            XCTAssertTrue(controls.fired)
+            XCTAssertFalse(sameIcon.fired)
         }
     }
 
     func testVolumeOnlyRefreshDoesNotRepublishOutputName() throws {
         try withDevice { device, model, audio in
             var names: [String] = []
-            let changes = model.$audioOutput.dropFirst().sink { names.append($0) }
+            let changes = model.connection.$outputName.dropFirst().sink { names.append($0) }
             defer { changes.cancel() }
             device.level = 0.45
             audio.refresh()

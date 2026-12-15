@@ -42,7 +42,7 @@ final class MediaResponsivenessTests: XCTestCase {
         defer { controller.stop() }
         XCTAssertTrue(model.playing)
         let started = Date()
-        controller.command(2)
+        controller.command(.playPause)
         let elapsed = Date().timeIntervalSince(started)
         XCTAssertLessThan(elapsed, 0.1, "button feedback must not wait for adapter I/O")
         XCTAssertFalse(model.playing)

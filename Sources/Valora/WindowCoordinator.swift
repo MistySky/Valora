@@ -42,186 +42,17 @@ struct DisplayDescriptor: Equatable, Sendable {
     }
 }
 
-final class NotchPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    /// The notch is an edge-anchored, programmatically positioned panel. AppKit
-    /// may otherwise constrain a window to the visible frame/menu-bar area
-    /// during screen/Space transitions, producing a short down-shifted notch.
-    /// This does not add an offset; it preserves the caller's full-screen top
-    /// coordinate. Normal user-driven window movement never applies here.
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
-}
-final class EdgeHostingView: NSHostingView<NotchView> {
-    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsetsZero }
-    var trackingSize: CGSize = .zero
-    var onPointerBoundary: (() -> Void)?
-    private var pointerTrackingArea: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        guard trackingSize.width > 0, trackingSize.height > 0 else {
-            if let pointerTrackingArea { removeTrackingArea(pointerTrackingArea) }
-            pointerTrackingArea = nil
-            return
-        }
-        let rect = CGRect(x: (bounds.width - trackingSize.width) / 2, y: 0,
-                          width: trackingSize.width, height: trackingSize.height)
-        // Keep the live area when its geometry is unchanged. Check membership
-        // as well: AppKit/remounting may have removed a previously stored area.
-        if let pointerTrackingArea, pointerTrackingArea.rect == rect,
-           trackingAreas.contains(where: { $0 === pointerTrackingArea }) { return }
-        if let pointerTrackingArea { removeTrackingArea(pointerTrackingArea) }
-        let area = NSTrackingArea(rect: rect,
-                                  options: [.mouseEnteredAndExited, .activeAlways],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        pointerTrackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onPointerBoundary?()
-        super.mouseEntered(with: event)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onPointerBoundary?()
-        super.mouseExited(with: event)
-    }
-}
-
-final class NotchHoverSensorView: NSView {
-    var onPointerEvent: (() -> Void)?
-    private var pointerTrackingArea: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let pointerTrackingArea { removeTrackingArea(pointerTrackingArea) }
-        let area = NSTrackingArea(rect: .zero,
-                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        pointerTrackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { onPointerEvent?() }
-    override func mouseExited(with event: NSEvent) { onPointerEvent?() }
-}
-
 /// One NSPanel per enabled display. Media content is shared; geometry, pointer,
 /// hover and panel ownership are per screen. Only the active screen renders the
 /// dynamic player surface; passive screens stay compact but remain interactive.
-#if VALORA_DEVELOPMENT
-/// Debug seam: proves the conservative prefilter actually skipped the expensive
-/// `NotchShape.path(in:)` construction, and that near points still use it.
 @MainActor
-enum NotchHitTestDiagnostics {
-    private(set) static var pathConstructions = 0
-    private(set) static var prefilterExclusions = 0
-    private(set) static var coarseExclusions = 0
-    static func reset() {
-        pathConstructions = 0
-        prefilterExclusions = 0
-        coarseExclusions = 0
-    }
-    static func recordPathConstruction() { pathConstructions += 1 }
-    static func recordPrefilterExclusion() { prefilterExclusions += 1 }
-    static func recordCoarseExclusion() { coarseExclusions += 1 }
-}
-
-/// Debug observability: counts real `ignoresMouseEvents` window assignments at
-/// the dedup helper site. `assignments` can only increase when the NSWindow
-/// setter was actually invoked; `skippedUnchanged` counts events whose target
-/// already matched the window's live property.
-@MainActor
-enum PointerStateDiagnostics {
-    private(set) static var assignments = 0
-    private(set) static var skippedUnchanged = 0
-    static func reset() {
-        assignments = 0
-        skippedUnchanged = 0
-    }
-    static func recordAssignment() { assignments += 1 }
-    static func recordSkipped() { skippedUnchanged += 1 }
-}
-#endif
-
-/// Stable key for the exact hit-test path. CGFloat values compare exactly
-/// because they are derived from the same geometry model that supplies the
-/// path; a changed shape must rebuild the path.
-private struct HoverPathKey: Equatable {
-    let width: CGFloat
-    let height: CGFloat
-    let topRadius: CGFloat
-    let bottomRadius: CGFloat
-    let style: Int
-}
-
-@MainActor
-final class WindowCoordinator {
-    @MainActor
-    private final class ScreenPanel {
-        let id: String
-        var display: DisplayDescriptor
-        let panel: NotchPanel
-        var geometry: NotchGeometry
-        var pointerInside = false
-        var pendingHover: DispatchWorkItem?
-        var hoverGeneration = 0
-        var moveObserver: NSObjectProtocol?
-        /// Cache the exact notch path for the current geometry. The path is
-        /// only rebuilt when size/radii/style change, not on every mouse move.
-        var hoverPathKey: HoverPathKey?
-        var hoverPath: CGPath?
-        /// Cached target of `panel.ignoresMouseEvents`. All coordinator paths
-        /// that change it update this value; explicitly marked dirty when a
-        /// test/other path writes the real window property behind our back.
-        var lastIgnoresMouseEvents = true
-        var ignoresMouseEventsDirty = false
-        /// Hot-path mirror of the window frame/visibility. Reading these two
-        /// NSPanel properties on every global mouse event still crosses into
-        /// AppKit; the coordinator updates the mirror at every place/order call.
-        var surfaceFrame: CGRect
-        var surfaceVisible = false
-        var hoverSensor: NSPanel?
-        init(display: DisplayDescriptor, panel: NotchPanel, geometry: NotchGeometry) {
-            self.id = display.id; self.display = display; self.panel = panel; self.geometry = geometry
-            self.lastIgnoresMouseEvents = panel.ignoresMouseEvents
-            self.surfaceFrame = panel.frame
-        }
-
-        func markIgnoresMouseEventsDirty() {
-            ignoresMouseEventsDirty = true
-        }
-
-        func setIgnoresMouseEvents(_ value: Bool) {
-            if ignoresMouseEventsDirty {
-                lastIgnoresMouseEvents = panel.ignoresMouseEvents
-                ignoresMouseEventsDirty = false
-            }
-            guard lastIgnoresMouseEvents != value else {
-                #if VALORA_DEVELOPMENT
-                PointerStateDiagnostics.recordSkipped()
-                #endif
-                return
-            }
-            lastIgnoresMouseEvents = value
-            panel.ignoresMouseEvents = value
-            #if VALORA_DEVELOPMENT
-            PointerStateDiagnostics.recordAssignment()
-            #endif
-        }
-    }
-
+final class WindowCoordinator: TrackChangeReceiving {
     unowned let model: AppModel
     private let displayProvider: () -> [DisplayDescriptor]
     private let pointerLocationProvider: () -> NSPoint
     private(set) var panel: NotchPanel!
-    private var panels: [ScreenPanel] = []
-    private var active: ScreenPanel!
+    private var panels: [DesktopSurface] = []
+    private var active: DesktopSurface!
     private var applicationObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var subscriptions = Set<AnyCancellable>()
@@ -238,26 +69,26 @@ final class WindowCoordinator {
     }
 
     func start(trackPointer: Bool = true) {
-        model.trackChangedHandler = { [weak self] identity in
-            self?.handleTrackChanged(identity)
+        guard screenStateMonitor == nil else { return }
+        model.trackChangeReceiver = self
+        let monitor = ScreenStateMonitor { [weak self] in
+            guard let self else { return (false, false) }
+            return ScreenStateMonitor.currentState(selection: self.model.settings.selectedDisplay)
         }
-        let monitor = ScreenStateMonitor(screens: { [weak self] in
-            guard let self else { return [] }
-            return SettingsDisplayCatalog.selectedScreens(self.model.settings.selectedDisplay)
-        })
+        // The first synchronous scan can already detect a hidden desktop.
+        screenStateMonitor = monitor
         monitor.onStateChange = { [weak self] in self?.applyScreenState() }
         monitor.start()
-        screenStateMonitor = monitor
 
         place()
-        updateVisibility()
+        applyScreenState()
         if trackPointer {
-            model.frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            model.playbackSource.frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
             applicationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { [weak self] event in
                 let bundle = (event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.model.frontmostBundleIdentifier = bundle
+                    self.model.playbackSource.frontmostBundleIdentifier = bundle
                     self.musicVisibilityChanged()
                 }
             }
@@ -280,7 +111,7 @@ final class WindowCoordinator {
                 MainActor.assumeIsolated { self?.updateVisibility() }
             }
         }.store(in: &subscriptions)
-        model.$connectionToast.removeDuplicates().sink { [weak self] _ in
+        model.connection.$toast.removeDuplicates().sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.updateVisibility() }
             }
@@ -295,7 +126,7 @@ final class WindowCoordinator {
                 MainActor.assumeIsolated { self?.musicVisibilityChanged() }
             }
         }.store(in: &subscriptions)
-        model.$frontmostBundleIdentifier.combineLatest(model.$mediaBundleIdentifier).sink { [weak self] _ in
+        model.playbackSource.$frontmostBundleIdentifier.combineLatest(model.playbackSource.$bundleIdentifier).sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.musicVisibilityChanged() }
             }
@@ -305,7 +136,9 @@ final class WindowCoordinator {
                 MainActor.assumeIsolated { self?.updateVisibility() }
             }
         }.store(in: &subscriptions)
-        model.settings.$forceSimulatedNotch.removeDuplicates().sink { [weak self] _ in
+        // place() already used both initial display preferences. Replaying
+        // either on the next turn resets a first click or pending hover.
+        model.settings.$forceSimulatedNotch.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.place() }
             }
@@ -326,23 +159,23 @@ final class WindowCoordinator {
                 }
             }
         }.store(in: &subscriptions)
-        model.settings.$selectedDisplay.removeDuplicates().sink { [weak self] _ in
+        model.settings.$selectedDisplay.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.place() }
             }
         }.store(in: &subscriptions)
-        Publishers.MergeMany(
-            model.settings.$hideWhileInFullscreen.map { _ in () }.eraseToAnyPublisher(),
-            model.settings.$hideWhileInMissionControl.map { _ in () }.eraseToAnyPublisher()
-        ).sink { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.screenStateMonitor?.refresh()
-                    self.applyScreenState()
+        // The initial pair was applied above. A real preference change still
+        // resamples the current desktop before applying the new hide policy.
+        model.settings.$hideWhileInFullscreen.combineLatest(model.settings.$hideWhileInMissionControl)
+            .dropFirst().sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.screenStateMonitor?.refresh()
+                        self.applyScreenState()
+                    }
                 }
-            }
-        }.store(in: &subscriptions)
+            }.store(in: &subscriptions)
         Publishers.MergeMany(
             model.settings.$hoverEnabled.map { _ in () }.eraseToAnyPublisher(),
             model.settings.$hoverDelay.map { _ in () }.eraseToAnyPublisher()
@@ -360,10 +193,10 @@ final class WindowCoordinator {
             }
         }.store(in: &subscriptions)
         Publishers.MergeMany(
-            model.$isSessionLocked.map { _ in () }.eraseToAnyPublisher(),
-            model.$lockIndicator.map { _ in () }.eraseToAnyPublisher(),
-            model.$lockNotchMounted.map { _ in () }.eraseToAnyPublisher(),
-            model.$lockOverlayReady.map { _ in () }.eraseToAnyPublisher()
+            model.lockScreen.$isSessionLocked.map { _ in () }.eraseToAnyPublisher(),
+            model.lockScreen.$indicator.map { _ in () }.eraseToAnyPublisher(),
+            model.lockScreen.$notchMounted.map { _ in () }.eraseToAnyPublisher(),
+            model.lockScreen.$overlayReady.map { _ in () }.eraseToAnyPublisher()
         ).sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.updateVisibility() }
@@ -396,98 +229,20 @@ final class WindowCoordinator {
 
     // MARK: - Panels and screens
 
-    private func geometry(for display: DisplayDescriptor) -> NotchGeometry {
-        .calculate(screenWidth:display.frame.width, safeAreaTop:display.safeAreaTop,
-                   auxiliaryLeftWidth:display.auxiliaryLeftWidth,
-                   auxiliaryRightWidth:display.auxiliaryRightWidth,
-                   menuBarHeight:display.menuBarHeight,
-                   simulated:model.settings.forceSimulatedNotch)
+    private func makeSurface(_ layout: NotchDisplayLayout) -> DesktopSurface {
+        DesktopSurface(layout: layout, model: model, trackingSize: { self.trackingSize(for: $0) },
+            onBoundary: { [weak self] in
+                guard let self else { return }
+                self.trackMouse(at: self.pointerLocationProvider())
+            },
+            onClick: { [weak self] surface, point in self?.recoverClick(on: surface, at: point) },
+            onMove: { [weak self] window in
+                guard let self, let record = self.panels.first(where: { $0.panel === window }) else { return }
+                self.anchorPanelTop(record)
+            })
     }
 
-    private func makeScreenPanel(_ display: DisplayDescriptor) -> ScreenPanel {
-        let target = NSRect(x:display.frame.midX-312, y:display.frame.maxY-320, width:624, height:320)
-        let window = NotchPanel(contentRect:target, styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
-        window.isOpaque = false; window.backgroundColor = .clear; window.hasShadow = false; window.isMovable = false
-        window.isReleasedWhenClosed = false; window.hidesOnDeactivate = false; window.canBecomeVisibleWithoutLogin = true
-        window.collectionBehavior = [.canJoinAllSpaces,.stationary,.ignoresCycle,.fullScreenAuxiliary]
-        window.level = NSWindow.Level(rawValue:Int(CGShieldingWindowLevel())+1)
-        window.ignoresMouseEvents = true; window.acceptsMouseMovedEvents = true; window.animationBehavior = .none
-        window.sharingType = model.settings.hideFromScreenCapture ? .none : .readOnly
-        window.identifier = NSUserInterfaceItemIdentifier(display.id)
-        let geom = geometry(for:display)
-        let host = EdgeHostingView(rootView: NotchView(model:model, settings:model.settings,
-                                                       compactOnly:true, geometryOverride:geom,
-                                                       allowsDynamic:false))
-        host.sizingOptions = []
-        host.onPointerBoundary = { [weak self] in
-            self?.trackMouse(at: NSEvent.mouseLocation)
-        }
-        window.contentView = host
-        let record = ScreenPanel(display: display, panel: window, geometry: geom)
-        record.surfaceFrame = window.frame
-        let sensor = makeHoverSensor(for: record)
-        record.hoverSensor = sensor
-        window.addChildWindow(sensor, ordered: .below)
-        record.moveObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let window,
-                          let record = self.panels.first(where: { $0.panel === window }) else { return }
-                    self.anchorPanelTop(record)
-                }
-            }
-        return record
-    }
-
-    /// The notch uses the same compact edge panel in normal/lock states. Lock
-    /// is a content/activity swap inside that panel, not a separate full-screen
-    /// window or a lower bar. The frame stays screen-top anchored.
-    private func panelFrame(for record: ScreenPanel) -> NSRect {
-        // Rendering/animation keeps the accepted 624x320 canvas. Input comes
-        // from the small exact-notch sensor below, so this transparent canvas
-        // does not need to accept desktop mouse events.
-        NSRect(x: record.display.frame.midX - 312,
-               y: record.display.frame.maxY - 320,
-               width: 624, height: 320)
-    }
-
-    private func hoverSensorFrame(for record: ScreenPanel) -> NSRect {
-        let size = trackingSize(for: record)
-        return NSRect(x: record.display.frame.midX - size.width / 2,
-                      y: record.display.frame.maxY - size.height,
-                      width: max(1, size.width), height: max(1, size.height))
-    }
-
-    private func makeHoverSensor(for record: ScreenPanel) -> NSPanel {
-        let frame = hoverSensorFrame(for: record)
-        let sensor = NSPanel(contentRect: frame,
-                             styleMask: [.borderless, .nonactivatingPanel],
-                             backing: .buffered, defer: false)
-        sensor.isOpaque = false
-        sensor.backgroundColor = .clear
-        sensor.hasShadow = false
-        sensor.isMovable = false
-        sensor.isReleasedWhenClosed = false
-        sensor.hidesOnDeactivate = false
-        sensor.canBecomeVisibleWithoutLogin = true
-        sensor.ignoresMouseEvents = false
-        sensor.animationBehavior = .none
-        sensor.level = record.panel.level
-        sensor.collectionBehavior = record.panel.collectionBehavior
-        let view = NotchHoverSensorView(frame: NSRect(origin: .zero, size: frame.size))
-        view.onPointerEvent = { [weak self] in self?.trackMouse(at: NSEvent.mouseLocation) }
-        sensor.contentView = view
-        return sensor
-    }
-
-    private func updateHoverSensor(for record: ScreenPanel) {
-        let frame = hoverSensorFrame(for: record)
-        if let sensor = record.hoverSensor, sensor.frame != frame {
-            sensor.setFrame(frame, display: false)
-        }
-    }
-
-    private func trackingSize(for record: ScreenPanel) -> CGSize {
+    private func trackingSize(for record: DesktopSurface) -> CGSize {
         if record === active {
             if model.expanded || model.presentation.phase != .collapsed {
                 let visible = model.visibleSize
@@ -505,40 +260,22 @@ final class WindowCoordinator {
             quickPeek: .none, tuning: .zero)
     }
 
-    private func updateTrackingSize(for record: ScreenPanel) {
-        guard let host = record.panel.contentView as? EdgeHostingView else { return }
-        host.trackingSize = trackingSize(for: record)
-        host.updateTrackingAreas()
-    }
-
     /// Reassert the panel's screen-top edge after ordering, when WindowServer
     /// may have applied a menu-bar/safe-area constraint during a login Space
     /// handoff. This is event-driven, not a repeating order-front timer.
-    private func anchorPanelTop(_ record: ScreenPanel) {
+    private func anchorPanelTop(_ record: DesktopSurface) {
         let before = record.panel.frame
-        let target = panelFrame(for: record)
-        if record.panel.frame != target {
-            record.panel.setFrame(target, display: false)
-        }
-        record.surfaceFrame = record.panel.frame
+        record.anchor()
         recordDiagnostic(record, reason: "anchor", panelBefore: before)
     }
 
-    private func recordDiagnostic(_ record: ScreenPanel, reason: String, panelBefore: CGRect? = nil) {
+    private func recordDiagnostic(_ record: DesktopSurface, reason: String, panelBefore: CGRect? = nil) {
         guard NotchWindowDiagnostic.shared.isEnabled else { return }
-        let host = record.panel.contentView
-        host?.layoutSubtreeIfNeeded()
-        let hostFrame = host?.frame ?? .zero
-        let hostBounds = host?.bounds ?? .zero
-        let hostSafeArea = host?.safeAreaInsets ?? NSEdgeInsetsZero
-        let hostTop = NotchDiagnosticCoordinate.hostTop(bounds: hostBounds,
-                                                        isFlipped: host?.isFlipped ?? false)
-        let contentTopScreen: CGPoint? = {
-            guard let host, let window = record.panel as NSWindow? else { return nil }
-            let point = host.convert(NSPoint(x: host.bounds.midX, y: hostTop), to: nil)
-            return window.convertPoint(toScreen: point)
-        }()
-        let phase = model.lockIndicator.phase
+        let host = record.host
+        host.layoutSubtreeIfNeeded()
+        let hostTop = NotchDiagnosticCoordinate.hostTop(bounds: host.bounds, isFlipped: host.isFlipped)
+        let point = host.convert(NSPoint(x: host.bounds.midX, y: hostTop), to: nil)
+        let phase = model.lockScreen.indicator.phase
         NotchWindowDiagnostic.shared.record(
             role: "primary",
             reason: reason,
@@ -556,53 +293,36 @@ final class WindowCoordinator {
             contourTopInset: model.contour.topInset,
             panelBefore: panelBefore ?? record.panel.frame,
             panelAfter: record.panel.frame,
-            hostFrame: hostFrame,
-            hostBounds: hostBounds,
-            hostSafeArea: hostSafeArea,
+            hostFrame: host.frame,
+            hostBounds: host.bounds,
+            hostSafeArea: host.safeAreaInsets,
             hostTop: hostTop,
-            contentTopScreen: contentTopScreen,
+            contentTopScreen: record.panel.convertPoint(toScreen: point),
             visible: record.panel.isVisible,
-            sessionLocked: model.isSessionLocked,
-            notchMounted: model.lockNotchMounted,
+            sessionLocked: model.lockScreen.isSessionLocked,
+            notchMounted: model.lockScreen.notchMounted,
             windowNumber: record.panel.windowNumber)
     }
 
     private func place() {
         let selected = LockDisplayPolicy.targets(from: displayProvider(), preference: model.settings.selectedDisplay)
         let wanted = Set(selected.map(\.id))
-        var kept: [ScreenPanel] = []
+        var kept: [DesktopSurface] = []
         for record in panels {
             if wanted.contains(record.id) {
                 kept.append(record)
             } else {
-                record.pendingHover?.cancel()
-                if let observer = record.moveObserver {
-                    NotificationCenter.default.removeObserver(observer)
-                    record.moveObserver = nil
-                }
-                record.panel.orderOut(nil)
-                record.hoverSensor?.orderOut(nil)
-                record.hoverSensor?.contentView = nil
-                record.hoverSensor?.close()
-                record.hoverSensor = nil
-                record.panel.contentView = nil
-                record.panel.close()
+                record.close()
             }
         }
         panels = kept
         for display in selected {
             let id = display.id
-            let geom = geometry(for:display)
+            let layout = NotchDisplayLayout(display: display, simulated: model.settings.forceSimulatedNotch)
             if let record = panels.first(where: { $0.id == id }) {
-                record.display = display
-                record.geometry = geom
-                record.panel.identifier = NSUserInterfaceItemIdentifier(id)
-                record.panel.setFrame(panelFrame(for: record), display:true)
-                record.surfaceFrame = record.panel.frame
-                updateTrackingSize(for: record)
-                updateHoverSensor(for: record)
+                record.reposition(layout) { trackingSize(for: record) }
             } else {
-                panels.append(makeScreenPanel(display))
+                panels.append(makeSurface(layout))
             }
         }
         model.allowsMultiDisplayDynamic = model.settings.selectedDisplay == "All displays" && panels.count > 1
@@ -643,11 +363,11 @@ final class WindowCoordinator {
                                      guard let self, let record else { return }
                                      self.activate(record)
                                  })
-            (record.panel.contentView as? EdgeHostingView)?.rootView = root
+            record.host.rootView = root
         }
     }
 
-    private func activate(_ record: ScreenPanel) {
+    private func activate(_ record: DesktopSurface) {
         guard record !== active, !model.pointerInteractionActive else { return }
         cancelPendingHover()
         if let old = active {
@@ -680,66 +400,43 @@ final class WindowCoordinator {
         // while it animates closed. Hiding here would make the notch disappear
         // and reappear, which is the observed "pull down then return" defect.
         let visible = !model.screenHidden && model.settings.showNotch
-            && (!model.isSessionLocked || lockVisible || model.isLockTransitioning
+            && (!model.lockScreen.isSessionLocked || lockVisible || model.isLockTransitioning
                 || model.isLockNeutralGeometry)
             && (!model.settings.hideWhenIdle || model.showsMusicActivity
-                || model.expanded || model.connectionToast != nil || lockVisible
+                || model.expanded || model.connection.toast != nil || lockVisible
                 || model.isLockTransitioning || model.isLockNeutralGeometry)
         // Continuous content (compact lyrics timeline, waveform) checks this to
         // avoid animating an ordered-out panel. Published only on change so it
         // never becomes a per-refresh invalidation source itself.
         if model.notchSurfaceOnScreen != visible { model.notchSurfaceOnScreen = visible }
-        let filterLockPanels = model.isSessionLocked && model.lockNotchMounted && model.lockIndicator.phase != .locking
+        let filterLockPanels = model.lockScreen.isSessionLocked && model.lockScreen.notchMounted && model.lockScreen.indicator.phase != .locking
         let lockTarget = filterLockPanels ? lockTargetDisplay()?.id : nil
+        // The expanded flag clears at the start of collapse. Keep the full
+        // window through the last frame and throughout the lock handoff.
+        let fullCanvas = model.presentation.phase != .collapsed || model.lockScreen.isSessionLocked
+            || model.isLockStage || model.isLockNeutralGeometry
         for record in panels {
             let sharingType: NSWindow.SharingType = model.settings.hideFromScreenCapture ? .none : .readOnly
             if record.panel.sharingType != sharingType { record.panel.sharingType = sharingType }
             if filterLockPanels, record.id != lockTarget {
-                record.panel.orderOut(nil)
-                record.panel.ignoresMouseEvents = true
-                record.lastIgnoresMouseEvents = true
-                record.surfaceVisible = false
+                record.orderOut(clearPointer: false)
                 continue
             }
-            // The dedicated lock overlay owns the top surface while the real
-            // session is locked. The ordinary desktop panel stays ordered out
-            // until the overlay's neutral completion hands back.
-            if model.lockOverlayReady && model.isSessionLocked {
-                record.pendingHover?.cancel(); record.pendingHover = nil
-                record.pointerInside = false
-                record.panel.orderOut(nil)
-                record.panel.ignoresMouseEvents = true
-                record.lastIgnoresMouseEvents = true
-                record.surfaceVisible = false
+            // The dedicated lock overlay owns the surface until it hands
+            // back to the desktop after the neutral stage.
+            if model.lockScreen.overlayReady && model.lockScreen.isSessionLocked {
+                record.orderOut(clearPointer: true)
                 continue
             }
             if visible {
-                // The small exact-notch sensor receives re-entry while the
-                // panel is click-through; the full 624x320 canvas remains for
-                // the accepted animation, but only becomes an event target
-                // while the pointer is actually inside the notch.
-                record.panel.ignoresMouseEvents = !record.pointerInside
-                record.lastIgnoresMouseEvents = !record.pointerInside
-                let targetFrame = panelFrame(for: record)
-                if record.panel.frame != targetFrame { record.panel.setFrame(targetFrame, display: false) }
-                record.surfaceFrame = record.panel.frame
-                updateTrackingSize(for: record)
-                updateHoverSensor(for: record)
-                record.hoverSensor?.orderFrontRegardless()
-                record.panel.orderFrontRegardless()
-                record.surfaceVisible = true
+                record.orderFront(fullCanvas: fullCanvas) { trackingSize(for: record) }
                 anchorPanelTop(record)
                 if record === active { recordDiagnostic(record, reason: "visibility") }
             } else {
-                record.pendingHover?.cancel(); record.pendingHover = nil
-                record.pointerInside = false
-                record.panel.orderOut(nil)
-                record.panel.ignoresMouseEvents = true
-                record.lastIgnoresMouseEvents = true
-                record.surfaceVisible = false
+                record.orderOut(clearPointer: true)
             }
         }
-        if !visible || model.isSessionLocked {
+        if !visible || model.lockScreen.isSessionLocked {
             clearPointerOwnership()
         } else {
             syncHoverExitTracking()
@@ -748,170 +445,28 @@ final class WindowCoordinator {
 
     // MARK: - Pointer / hover
 
-    /// Screen-space superset of the visible shape. Checking this before asking
-    /// the model for its presentation size/contour keeps the common case (the
-    /// pointer is anywhere else on the desktop) independent of SwiftUI geometry
-    /// and path construction. The margin covers the notch shoulders/hover scale
-    /// and only makes the prefilter more permissive.
-    static let coarseHoverMargin: CGFloat = 96
-
-    static func coarseHoverBounds(for panelFrame: CGRect) -> CGRect? {
-        guard !panelFrame.isNull, !panelFrame.isEmpty,
-              panelFrame.width.isFinite, panelFrame.height.isFinite else { return nil }
-        return panelFrame.insetBy(dx: -coarseHoverMargin, dy: -coarseHoverMargin)
+    private func containsMouse(_ record: DesktopSurface, point: NSPoint) -> Bool {
+        record.contains(point) {
+            if record === active { return (model.visibleLayout, model.hoverScale) }
+            let size = trackingSize(for: record)
+            let contour = NotchContour.stationary(
+                geometry: record.geometry, simulated: model.settings.forceSimulatedNotch,
+                expanded: false, expandedCorners: false, active: model.showsMusicActivity,
+                visibleHeight: size.height)
+            return (NotchSurfaceLayout(size: size, contour: contour), CGSize(width: 1, height: 1))
+        }
     }
 
-    private func containsMouse(_ record: ScreenPanel, point: NSPoint) -> Bool {
-        guard record.surfaceVisible else { return false }
-        if let bounds = Self.coarseHoverBounds(for: record.surfaceFrame),
-           !bounds.contains(point) {
-            #if VALORA_DEVELOPMENT
-            NotchHitTestDiagnostics.recordCoarseExclusion()
-            #endif
-            return false
-        }
-        let size: CGSize
-        let contour: NotchContour
-        let scale: CGSize
-        if record === active {
-            size = model.visibleSize
-            contour = model.contour
-            scale = model.hoverScale
-        } else {
-            size = PresentationMetrics.stationarySize(geometry:record.geometry,
-                simulated:model.settings.forceSimulatedNotch, expanded:.none, hasOutput:false,
-                notification:.none, liveActivity:model.showsMusicActivity ? .playing : .none,
-                quickPeek:.none, tuning:.zero)
-            contour = .stationary(geometry:record.geometry, simulated:model.settings.forceSimulatedNotch,
-                expanded:false, expandedCorners:false, active:model.showsMusicActivity,
-                visibleHeight:size.height)
-            scale = CGSize(width:1,height:1)
-        }
-        let local = NotchHoverMetrics.localPoint(
-            centeredX: point.x - record.surfaceFrame.midX,
-            topY: record.surfaceFrame.maxY - point.y - contour.topInset,
-            size: size, scale: scale)
-        let validScale = scale.width.isFinite && scale.height.isFinite
-            && scale.width > 0 && scale.height > 0
-        guard validScale else {
-            return exactCachedContainsMouse(localPoint: local, size: size,
-                                            contour: contour, record: record)
-        }
-        if let bounds = Self.conservativeHoverBounds(size: size, contour: contour),
-           Self.isStrictlyOutside(bounds, local) {
-            #if VALORA_DEVELOPMENT
-            NotchHitTestDiagnostics.recordPrefilterExclusion()
-            #endif
-            return false
-        }
-        return exactCachedContainsMouse(localPoint: local, size: size,
-                                        contour: contour, record: record)
-    }
-
-    private func exactCachedContainsMouse(localPoint: CGPoint, size: CGSize,
-                                          contour: NotchContour,
-                                          record: ScreenPanel) -> Bool {
-        let key = HoverPathKey(width: size.width, height: size.height,
-                               topRadius: contour.topRadius,
-                               bottomRadius: contour.bottomRadius,
-                               style: contour.style == .pill ? 0 : 1)
-        let path: CGPath
-        if let cached = record.hoverPath, record.hoverPathKey == key {
-            path = cached
-        } else {
-            #if VALORA_DEVELOPMENT
-            NotchHitTestDiagnostics.recordPathConstruction()
-            #endif
-            path = NotchShape(topRadius: contour.topRadius,
-                              bottomRadius: contour.bottomRadius,
-                              style: contour.style)
-                .path(in: CGRect(origin: .zero, size: size)).cgPath
-            record.hoverPathKey = key
-            record.hoverPath = path
-        }
-        // CoreGraphics' cached CGPath contains is substantially cheaper than
-        // SwiftUI's Path.contains/RenderBox bridge, and keeps the same nonzero
-        // winding rule used by the SwiftUI path here.
-        return path.contains(localPoint, using: .winding)
-    }
-
+    #if VALORA_DEVELOPMENT
     static func containsMouse(point: CGPoint, panelFrame: CGRect, size: CGSize,
                               contour: NotchContour, scale: CGSize) -> Bool {
-        let local = NotchHoverMetrics.localPoint(
-            centeredX:point.x-panelFrame.midX,
-            topY:panelFrame.maxY-point.y-contour.topInset,
-            size:size,scale:scale)
-        // A non-finite/non-positive hover scale is abnormal input: skip the
-        // prefilter and keep the original exact path decision.
-        let validScale = scale.width.isFinite && scale.height.isFinite
-            && scale.width > 0 && scale.height > 0
-        guard validScale else {
-            return preciseContainsMouse(localPoint: local, size: size, contour: contour)
-        }
-        return Self.containsMouse(localPoint: local, size: size, contour: contour)
+        DesktopHitRegion.uncachedContains(point, in: panelFrame, size: size, contour: contour, scale: scale)
     }
 
     static func containsMouse(localPoint: CGPoint, size: CGSize, contour: NotchContour) -> Bool {
-        // ±∞ satisfies a strict `<`/`>` comparison and NaN can let the other
-        // coordinate decide, so non-finite points must never be prefiltered.
-        guard localPoint.x.isFinite, localPoint.y.isFinite else {
-            return preciseContainsMouse(localPoint: localPoint, size: size, contour: contour)
-        }
-        if let bounds = conservativeHoverBounds(size: size, contour: contour),
-           isStrictlyOutside(bounds, localPoint) {
-            #if VALORA_DEVELOPMENT
-            NotchHitTestDiagnostics.recordPrefilterExclusion()
-            #endif
-            return false
-        }
-        return preciseContainsMouse(localPoint: localPoint, size: size, contour: contour)
+        DesktopHitRegion.uncachedContains(localPoint, size: size, contour: contour)
     }
-
-    /// The expensive branch: building `NotchShape.path(in:)` and evaluating
-    /// `Path.contains`. Only reached for points inside the conservative range
-    /// or when the geometry is abnormal.
-    private static func preciseContainsMouse(localPoint: CGPoint, size: CGSize,
-                                             contour: NotchContour) -> Bool {
-        #if VALORA_DEVELOPMENT
-        NotchHitTestDiagnostics.recordPathConstruction()
-        #endif
-        return NotchShape(topRadius: contour.topRadius, bottomRadius: contour.bottomRadius, style: contour.style)
-            .path(in: CGRect(origin: .zero, size: size)).contains(localPoint)
-    }
-
-    /// Conservative axis-aligned superset of `NotchShape.path(in:)` for the
-    /// same rect. Returns nil for non-finite or implausible geometry so the
-    /// caller always falls back to the exact path.
-    private static func conservativeHoverBounds(size: CGSize, contour: NotchContour) -> CGRect? {
-        let width = size.width, height = size.height
-        guard width.isFinite, height.isFinite, width > 0, height > 0,
-              width <= 1_000_000, height <= 1_000_000,
-              contour.topRadius.isFinite, contour.bottomRadius.isFinite,
-              contour.topRadius >= 0, contour.bottomRadius >= 0 else { return nil }
-        switch contour.style {
-        case .pill:
-            // Continuous rounded rect: always inside its own rect.
-            return CGRect(origin: .zero, size: size)
-        case .notch:
-            // Mirrors NotchShape's own clamping, without building the path.
-            let b = max(0, min(contour.bottomRadius, min(width / 2, height)))
-            let t = max(0, min(contour.topRadius, min(24, height - b)))
-            guard b.isFinite, t.isFinite else { return nil }
-            // Body [0,width]x[0,height] plus each top shoulder rect extending
-            // 2*t sideways and 2*t down from the top edge.
-            let extensionX = 2 * t
-            return CGRect(x: -extensionX, y: 0,
-                          width: width + 2 * extensionX,
-                          height: max(height, extensionX))
-        }
-    }
-
-    /// Strictly outside only: the shoulder/body boundary itself still goes
-    /// through the original path check.
-    private static func isStrictlyOutside(_ bounds: CGRect, _ point: CGPoint) -> Bool {
-        point.x < bounds.minX || point.x > bounds.maxX
-            || point.y < bounds.minY || point.y > bounds.maxY
-    }
+    #endif
 
     private static let pointerUpdateInterval: TimeInterval = 1.0 / 120.0
     /// Hover-only fallback: sensor/panel exit events can be lost when the
@@ -959,6 +514,9 @@ final class WindowCoordinator {
             stopHoverExitTracking()
             return
         }
+        // Keep the timer armed. The first tick after a drag must see the live
+        // pointer, but trackMouse ignores every sample while dragging.
+        guard !model.pointerInteractionActive else { return }
         trackMouse(at: pointerLocationProvider())
     }
 
@@ -971,8 +529,7 @@ final class WindowCoordinator {
         for record in panels {
             record.pointerInside = false
             cancelPendingHover(record)
-            record.panel.ignoresMouseEvents = true
-            record.lastIgnoresMouseEvents = true
+            record.resetMouseEvents(ignoring: true)
         }
         stopHoverExitTracking()
         model.presenter.pointerEntered(false)
@@ -980,11 +537,11 @@ final class WindowCoordinator {
 
     private func trackMouse(at point: NSPoint) {
         guard !model.pointerInteractionActive else { return }
-        guard model.notchSurfaceOnScreen || model.isSessionLocked else {
+        guard model.notchSurfaceOnScreen || model.lockScreen.isSessionLocked else {
             clearPointerOwnership()
             return
         }
-        if model.isSessionLocked {
+        if model.lockScreen.isSessionLocked {
             clearPointerOwnership()
             return
         }
@@ -1013,7 +570,20 @@ final class WindowCoordinator {
         syncHoverExitTracking()
     }
 
-    private func scheduleHover(_ record: ScreenPanel) {
+    private func recoverClick(on record: DesktopSurface, at point: CGPoint) {
+        guard !model.pointerInteractionActive, !model.lockScreen.isSessionLocked,
+              model.notchSurfaceOnScreen, model.presentation.phase == .collapsed,
+              panels.contains(where: { $0 === record }), containsMouse(record, point: point) else { return }
+        let host = record.host
+        let scale = record === active ? model.hoverScale.width : 1
+        let x = (point.x - record.panel.frame.midX) / scale + host.rootView.surfaceLayout.size.width / 2
+        guard host.rootView.acceptsExpansionTap(x: x) else { return }
+        trackMouse(at: point)
+        guard record === active, record.pointerInside else { return }
+        expand()
+    }
+
+    private func scheduleHover(_ record: DesktopSurface) {
         cancelPendingHover(record)
         guard model.settings.hoverEnabled else { return }
         // Keep the generation counter and increment on every scheduled hover;
@@ -1024,7 +594,7 @@ final class WindowCoordinator {
                 guard let self, let record, record === self.active,
                       record.pointerInside, self.model.settings.hoverEnabled,
                       !self.model.expanded, !self.model.pointerInteractionActive,
-                      !self.model.isSessionLocked else { return }
+                      !self.model.lockScreen.isSessionLocked else { return }
                 record.pendingHover = nil
                 self.model.presenter.expandOnHover()
                 self.updateVisibility()
@@ -1034,7 +604,7 @@ final class WindowCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, model.settings.hoverDelay), execute: work)
     }
 
-    private func cancelPendingHover(_ record: ScreenPanel) {
+    private func cancelPendingHover(_ record: DesktopSurface) {
         record.pendingHover?.cancel()
         record.pendingHover = nil
     }
@@ -1045,7 +615,7 @@ final class WindowCoordinator {
 
     /// Test/verification entry for the active interaction screen.
     func pointerChanged(_ inside: Bool) {
-        guard let active, !model.isSessionLocked else { return }
+        guard let active, !model.lockScreen.isSessionLocked else { return }
         if inside == active.pointerInside { return }
         active.pointerInside = inside
         active.setIgnoresMouseEvents(!inside)
@@ -1137,7 +707,7 @@ final class WindowCoordinator {
 
     // MARK: - Track-change target
 
-    private func handleTrackChanged(_ identity: String?) {
+    func handleTrackChanged(_ identity: String?) {
         guard !panels.isEmpty else { return }
         if model.expanded || model.presentation.phase != .collapsed {
             model.presenter.trackChanged(identity: identity)
@@ -1148,7 +718,7 @@ final class WindowCoordinator {
         model.presenter.trackChanged(identity: identity)
     }
 
-    private func peekTarget() -> ScreenPanel {
+    private func peekTarget() -> DesktopSurface {
         if let active, model.pointerInteractionActive || active.pointerInside { return active }
         if let inside = panels.first(where: { $0.pointerInside }) { return inside }
         let point = NSEvent.mouseLocation
@@ -1161,20 +731,9 @@ final class WindowCoordinator {
 
     isolated deinit {
         hoverExitTimer?.invalidate()
-        model.trackChangedHandler = nil
-        for record in panels {
-            record.pendingHover?.cancel()
-            if let observer = record.moveObserver {
-                NotificationCenter.default.removeObserver(observer)
-                record.moveObserver = nil
-            }
-            record.panel.orderOut(nil)
-            record.hoverSensor?.orderOut(nil)
-            record.hoverSensor?.contentView = nil
-            record.hoverSensor?.close()
-            record.panel.contentView = nil
-            record.panel.close()
-        }
+        // The model holds its current receiver weakly. Teardown must neither
+        // touch the unowned model nor detach a newer coordinator.
+        for record in panels { record.close() }
         if let applicationObserver { NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenStateMonitor?.stop()

@@ -79,7 +79,7 @@ final class ExpandedPageFlipTests: XCTestCase {
         model.media = MediaController(model, system: PushSystem(), tickScheduler: ManualMediaScheduler())
         model.notchGeometry = .calculate(screenWidth: 1920, safeAreaTop: 0, auxiliaryLeftWidth: nil,
                                          auxiliaryRightWidth: nil, menuBarHeight: 30, simulated: false)
-        model.devices = [AudioDevice(id: "fixture", name: "AirPods 3", left: 97, right: 91, single: nil,
+        model.connection.devices = [AudioDevice(id: "fixture", name: "AirPods 3", left: 97, right: 91, single: nil,
                                      active: true, isAirPods: true, caseBattery: 62, productID: 0x2013)]
         model.title = "A fixture song"
         model.artist = "A fixture artist"

@@ -99,7 +99,7 @@ final class ConnectivityControllerTests: XCTestCase {
         defer { controller.stop() }
         let delivered = XCTestExpectation(description: "Only current device data is published")
         var outputs: [String] = []
-        let token = model.$audioOutput.dropFirst().sink { output in
+        let token = model.connection.$outputName.dropFirst().sink { output in
             outputs.append(output)
             delivered.fulfill()
         }
@@ -144,13 +144,13 @@ final class ConnectivityControllerTests: XCTestCase {
         XCTAssertEqual(reads, 0)
 
         let delivered = XCTestExpectation(description: "Future reads are still possible")
-        let token = model.$audioOutput.dropFirst().sink { _ in delivered.fulfill() }
+        let token = model.connection.$outputName.dropFirst().sink { _ in delivered.fulfill() }
         defer { token.cancel() }
         allowed = true
         controller.refresh()
         let result = await XCTWaiter.fulfillment(of: [delivered], timeout: 2)
         XCTAssertEqual(result, .completed)
-        XCTAssertEqual(model.audioOutput, "Output 1")
+        XCTAssertEqual(model.connection.outputName, "Output 1")
     }
 
     func testFirstSnapshotIsBaselineAndNewConnectionArrivesOnce() {
@@ -160,13 +160,13 @@ final class ConnectivityControllerTests: XCTestCase {
         controller.start(polling: false)
         let first = device("first")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [first], output: "out"))
-        XCTAssertNil(model.connectionToast, "existing device must not become a new arrival")
+        XCTAssertNil(model.connection.toast, "existing device must not become a new arrival")
         let second = device("second")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [first, second], output: "out"))
-        XCTAssertEqual(model.connectionToast?.id, "second")
-        let generation = model.connectionArrivalGeneration
+        XCTAssertEqual(model.connection.toast?.id, "second")
+        let generation = model.connection.arrivalGeneration
         controller.verificationApply(ConnectedAudioSnapshot(devices: [first, second], output: "out"))
-        XCTAssertEqual(model.connectionArrivalGeneration, generation)
+        XCTAssertEqual(model.connection.arrivalGeneration, generation)
         controller.stop()
     }
 
@@ -179,13 +179,13 @@ final class ConnectivityControllerTests: XCTestCase {
         var second = device("second")
         second.modelUID = "2014 4c"
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base, second], output: "out"))
-        XCTAssertEqual(model.connectionToast?.id, "second")
-        let arrival = model.connectionArrivalGeneration
+        XCTAssertEqual(model.connection.toast?.id, "second")
+        let arrival = model.connection.arrivalGeneration
         second.modelUID = "2013 4c"
         second.left = 70
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base, second], output: "out"))
-        XCTAssertEqual(model.connectionToast?.movie, "airpods-3")
-        XCTAssertEqual(model.connectionArrivalGeneration, arrival)
+        XCTAssertEqual(model.connection.toast?.movie, "airpods-3")
+        XCTAssertEqual(model.connection.arrivalGeneration, arrival)
         controller.stop()
     }
 
@@ -196,7 +196,7 @@ final class ConnectivityControllerTests: XCTestCase {
         controller.start(polling: false)
         let low = device("first-low", battery: 10)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [low], output: "out"))
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         XCTAssertEqual(sound.plays, 0)
         controller.stop()
     }
@@ -212,17 +212,17 @@ final class ConnectivityControllerTests: XCTestCase {
         buds.modelUID = ""
         buds.single = 0
         controller.verificationApply(ConnectedAudioSnapshot(devices: [buds], output: "headphones"))
-        let first = try XCTUnwrap(model.connectionToast)
+        let first = try XCTUnwrap(model.connection.toast)
         XCTAssertNil(first.battery)
-        let generation = model.connectionArrivalGeneration
+        let generation = model.connection.arrivalGeneration
 
         buds.productID = 0x2013
         buds.left = 87
         buds.right = 85
         controller.verificationApply(ConnectedAudioSnapshot(devices: [buds], output: "headphones"))
-        XCTAssertEqual(model.connectionToast?.battery, 85)
-        XCTAssertEqual(model.connectionArrivalGeneration, generation)
-        XCTAssertFalse(model.connectionLowBattery)
+        XCTAssertEqual(model.connection.toast?.battery, 85)
+        XCTAssertEqual(model.connection.arrivalGeneration, generation)
+        XCTAssertFalse(model.connection.lowBattery)
         XCTAssertEqual(sound.plays, 0)
     }
 
@@ -236,7 +236,7 @@ final class ConnectivityControllerTests: XCTestCase {
         XCTAssertEqual(sound.plays, 0)
         let low = device("low", battery: 20, modelUID: "2013 4c")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [low], output: "out"))
-        XCTAssertTrue(model.connectionLowBattery)
+        XCTAssertTrue(model.connection.lowBattery)
         XCTAssertEqual(sound.plays, 1)
         let zero = device("low", battery: 0, modelUID: "2013 4c")
         XCTAssertEqual(zero.battery, 0)
@@ -257,13 +257,13 @@ final class ConnectivityControllerTests: XCTestCase {
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base], output: "out"))
         let new = device("new")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base, new], output: "out"))
-        XCTAssertEqual(model.connectionToast?.id, "new")
+        XCTAssertEqual(model.connection.toast?.id, "new")
         model.settings.bluetoothEnabled = false
         try? await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertNil(model.connectionToast)
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertNil(model.connection.toast)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         controller.verificationApply(ConnectedAudioSnapshot(devices: [new], output: "out"))
-        XCTAssertNil(model.connectionToast, "late result after switch-off must be ignored")
+        XCTAssertNil(model.connection.toast, "late result after switch-off must be ignored")
         controller.stop()
     }
 
@@ -311,13 +311,13 @@ final class ConnectivityControllerTests: XCTestCase {
         controller = nil
         XCTAssertNil(owner, "a blocked device read must not keep the controller alive")
 
-        let output = model.audioOutput
+        let output = model.connection.outputName
         source.finish(with: ConnectedAudioSnapshot(devices: [device("late")], output: "Late output"))
         let returned = await XCTWaiter.fulfillment(of: [source.returned], timeout: 2)
         XCTAssertEqual(returned, .completed)
-        XCTAssertEqual(model.audioOutput, output)
-        XCTAssertTrue(model.devices.isEmpty)
-        XCTAssertNil(model.connectionToast)
+        XCTAssertEqual(model.connection.outputName, output)
+        XCTAssertTrue(model.connection.devices.isEmpty)
+        XCTAssertNil(model.connection.toast)
     }
 
     func testLateSourceAcrossStopStartCannotReopenOldToast() async {
@@ -330,7 +330,7 @@ final class ConnectivityControllerTests: XCTestCase {
         controller.stop()
         controller.start(polling: false)
         try? await Task.sleep(nanoseconds: 400_000_000)
-        XCTAssertNil(model.connectionToast, "a source result from the previous generation must not show")
+        XCTAssertNil(model.connection.toast, "a source result from the previous generation must not show")
         controller.stop()
     }
 
@@ -343,10 +343,10 @@ final class ConnectivityControllerTests: XCTestCase {
         controller.start(polling: false)
         let base = device("base")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base], output: "out"))
-        XCTAssertNil(model.connectionToast)
+        XCTAssertNil(model.connection.toast)
         let fresh = device("fresh")
         controller.verificationApply(ConnectedAudioSnapshot(devices: [base, fresh], output: "out"))
-        XCTAssertEqual(model.connectionToast?.id, "fresh")
+        XCTAssertEqual(model.connection.toast?.id, "fresh")
         controller.stop()
     }
 
@@ -359,8 +359,8 @@ final class ConnectivityControllerTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 40_000_000)
         model.settings.bluetoothEnabled = false
         try? await Task.sleep(nanoseconds: 350_000_000)
-        XCTAssertNil(model.connectionToast)
-        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertNil(model.connection.toast)
+        XCTAssertTrue(model.connection.devices.isEmpty)
         controller.stop()
     }
 
@@ -379,12 +379,12 @@ final class ConnectivityControllerTests: XCTestCase {
         let firstCallCount = await source.callCount()
         XCTAssertEqual(firstCallCount, 1, "a second poll must not start a concurrent query")
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(model.connectionToast, nil, "the first source read is still baseline")
+        XCTAssertEqual(model.connection.toast, nil, "the first source read is still baseline")
         controller.refresh()
         try? await Task.sleep(nanoseconds: 300_000_000)
         let secondCallCount = await source.callCount()
         XCTAssertEqual(secondCallCount, 2)
-        XCTAssertEqual(model.connectionToast?.id, "delayed")
+        XCTAssertEqual(model.connection.toast?.id, "delayed")
         controller.stop()
     }
 }

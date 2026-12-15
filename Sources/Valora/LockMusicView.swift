@@ -6,8 +6,9 @@ import ReferenceCore
 /// `--lock-card-preview` inspection path, so what is checked there is exactly
 /// what the lock shows.
 struct LockMusicCard: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var settings: RevivalSettings
+    let model: AppModel
+    let settings: RevivalSettings
+    @ObservedObject private var updates: PlaybackViewUpdates
     var active: Bool
     /// Whether the lock row is actually presenting. Kept separate from the
     /// desktop notch flag so the native lyrics clock has one clear owner.
@@ -20,6 +21,17 @@ struct LockMusicCard: View {
     /// The row stays mounted while paused (user-confirmed: keep it expanded).
     /// It only disappears when the lyrics switch is off.
     private var showsLyricRow: Bool { settings.musicPreferences.showsLockScreenLyrics }
+
+    init(model: AppModel, settings: RevivalSettings, active: Bool, lyricsActive: Bool = true,
+         showsVolume: Binding<Bool>, palette: LockCardPalette = .standard) {
+        self.model = model
+        self.settings = settings
+        self.updates = settings.lockCardUpdates
+        self.active = active
+        self.lyricsActive = lyricsActive
+        self._showsVolume = showsVolume
+        self.palette = palette
+    }
 
     var body: some View {
         // Player first, then the optional lyric row, both inside one stack: the
@@ -59,7 +71,7 @@ struct LockMusicCard: View {
 /// desktop row when that experiment is compiled, with its own presentation
 /// active flag; normal Release uses the shipped CompactLyricsView.
 private struct LockLyricsRow: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let width: CGFloat
     let active: Bool
 
@@ -71,27 +83,43 @@ private struct LockLyricsRow: View {
                                       transitionStrategy: .legacyTimer)
         #else
         CompactLyricsView(model: model, width: width,
-                          centersNoteWhenEmpty: true)
+                          centersNoteWhenEmpty: true, active: active)
         #endif
     }
 }
 
 struct LockMusicView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var settings: RevivalSettings
-    @ObservedObject var coordinator: LockMusicCoordinator
+    let model: AppModel
+    let settings: RevivalSettings
+    // The coordinator owns the hosting windows. A retained root or a copied
+    // volume binding must not keep that entire session alive.
+    private weak var coordinator: LockMusicCoordinator?
+    @ObservedObject private var updates: PlaybackViewUpdates
+    let volumeBinding: Binding<Bool>
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    init(model: AppModel, settings: RevivalSettings, coordinator: LockMusicCoordinator) {
+        self.model = model
+        self.settings = settings
+        self.coordinator = coordinator
+        self.updates = coordinator.cardUpdates
+        self.volumeBinding = Binding(
+            get: { [weak coordinator] in coordinator?.showsVolume ?? false },
+            set: { [weak coordinator] in coordinator?.showsVolume = $0 })
+    }
 
     private var card: some View {
         LockMusicCard(model: model, settings: settings,
-                      active: coordinator.appeared,
-                      lyricsActive: coordinator.lyricsActive,
-                      showsVolume: $coordinator.showsVolume)
+                      active: coordinator?.appeared ?? false,
+                      lyricsActive: coordinator?.lyricsActive ?? false,
+                      showsVolume: volumeBinding)
     }
 
     var body: some View {
+        let appeared = coordinator?.appeared ?? false
+        let visible = coordinator?.visible ?? false
         VStack(spacing: 0) {
-            if coordinator.appeared {
+            if appeared {
                 card
                     .transition(reducedMotion ? .opacity : .asymmetric(
                         // The original slides the lock card up from below; a
@@ -100,7 +128,7 @@ struct LockMusicView: View {
                                              identity: LockSlideAndFade(offset: 0, opacity: 1)),
                         removal: .modifier(active: LockScaleAndFade(scale: 0.95, opacity: 0),
                                            identity: LockScaleAndFade(scale: 1, opacity: 1))))
-                    .allowsHitTesting(coordinator.visible)
+                    .allowsHitTesting(visible)
             }
         }
         // Top-aligned inside a fixed-height panel: the card's top never moves,
@@ -108,8 +136,8 @@ struct LockMusicView: View {
         .frame(width: 385, height: LockMusicCoordinator.canvasHeight, alignment: .top)
         .animation(reducedMotion ? .easeOut(duration: 0.12)
                    : .spring(duration: 0.6, bounce: 0.3).delay(0.075),
-                   value: coordinator.appeared)
-        .accessibilityHidden(!coordinator.visible)
+                   value: appeared)
+        .accessibilityHidden(!visible)
     }
 }
 

@@ -26,7 +26,7 @@ final class MonitorExpansionRoutingTests: XCTestCase {
             model.title = "Synthetic track"
             model.playing = true
             model.presenter.mediaStateChanged()
-            model.devices = [device]
+            model.connection.devices = [device]
             model.presenter.expandOnHover()
             XCTAssertTrue(model.expanded)
             XCTAssertFalse(model.expandedShowsMonitor)
@@ -61,7 +61,7 @@ final class MonitorExpansionRoutingTests: XCTestCase {
         withModel(["deviceBatteryIdle": false, "deviceBatteryPanel": false]) { model in
             model.notchGeometry = .calculate(screenWidth: 1728, safeAreaTop: 32,
                 auxiliaryLeftWidth: 771.5, auxiliaryRightWidth: 771.5, menuBarHeight: 32, simulated: false)
-            model.devices = [device]
+            model.connection.devices = [device]
             XCTAssertFalse(model.eligibleForIdleStatus)
             model.presenter.expandOnHover()
             XCTAssertTrue(model.expanded)
@@ -80,15 +80,15 @@ final class MonitorExpansionRoutingTests: XCTestCase {
     func testMusicOffOpensMonitorDirectlyAndClosesOnlyWhenLastSourceDisappears() {
         withModel { model in
             model.settings.nowPlayingEnabled = false
-            model.devices = [device]
+            model.connection.devices = [device]
             model.presenter.expand()
             XCTAssertTrue(model.expandedShowsMonitor)
             model.presenter.openExpandedMonitor()
             XCTAssertTrue(model.expandedShowsMonitor)
-            model.devices = []
+            model.connection.devices = []
             model.presenter.reconcileExpandedPage()
             XCTAssertFalse(model.expanded)
-            model.devices = [device]
+            model.connection.devices = [device]
             model.presenter.expandOnHover()
             XCTAssertTrue(model.expanded)
             XCTAssertTrue(model.expandedShowsMonitor)

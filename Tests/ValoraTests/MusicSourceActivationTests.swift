@@ -11,9 +11,9 @@ final class MusicSourceActivationTests: XCTestCase {
         model.title = "Track"
         var activations: [String] = []
         model.openMediaSourceAction = { activations.append($0) }
-        model.mediaBundleIdentifier = "com.test.first"
+        model.playbackSource.bundleIdentifier = "com.test.first"
         model.openCurrentMediaSource()
-        model.mediaBundleIdentifier = "com.test.second"
+        model.playbackSource.bundleIdentifier = "com.test.second"
         model.openCurrentMediaSource()
         XCTAssertEqual(activations, ["com.test.first", "com.test.second"])
         // No media controller is installed: opening a source must not invoke one.
@@ -29,7 +29,7 @@ final class MusicSourceActivationTests: XCTestCase {
         model.openMediaSourceAction = { _ in XCTFail("invalid source must not activate") }
         model.title = "Track"
         model.openCurrentMediaSource()
-        model.mediaBundleIdentifier = "com.test.player"
+        model.playbackSource.bundleIdentifier = "com.test.player"
         model.previewMode = true
         model.openCurrentMediaSource()
         model.previewMode = false

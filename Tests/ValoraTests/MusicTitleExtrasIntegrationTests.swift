@@ -13,7 +13,7 @@ final class MusicTitleExtrasIntegrationTests: XCTestCase {
         let draft = SettingsDraft(defaults: defaults)
         model.title = "Song (Live)"
         model.artist = "Artist [Band]"
-        model.mediaRevisionIdentity = "original-media-id"
+        model.playbackSource.revisionIdentity = "original-media-id"
         XCTAssertEqual(model.displayTitle, "Song (Live)")
 
         // Legacy value is ignored; the fixed policy keeps the full title.
@@ -22,7 +22,7 @@ final class MusicTitleExtrasIntegrationTests: XCTestCase {
         XCTAssertEqual(model.displayTitle, "Song (Live)")
         XCTAssertEqual(model.title, "Song (Live)")
         XCTAssertEqual(model.artist, "Artist [Band]")
-        XCTAssertEqual(model.mediaRevisionIdentity, "original-media-id")
+        XCTAssertEqual(model.playbackSource.revisionIdentity, "original-media-id")
         XCTAssertFalse(settings.musicPreferences.hideSongTitleExtras)
 
         let reloaded = AppModel(settings: RevivalSettings(defaults: defaults))

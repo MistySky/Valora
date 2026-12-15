@@ -13,16 +13,17 @@ final class SystemMediaSnapshotTests: XCTestCase {
         let metadata = original.withoutArtwork()
         XCTAssertEqual(original.artwork, Data([1, 2, 3, 4]))
         XCTAssertNil(metadata.artwork)
-        XCTAssertTrue(original.hasSameArtwork(as: metadata))
+        XCTAssertNotNil(original.artworkDigest)
+        XCTAssertEqual(original.artworkDigest, metadata.artworkDigest)
         XCTAssertEqual(original.identity, metadata.identity)
         XCTAssertEqual(original.position(at: 14), metadata.position(at: 14))
         payload["artworkData"] = Data([1, 2, 3, 5]).base64EncodedString()
         let changed = try XCTUnwrap(SystemMediaSnapshot(payload))
-        XCTAssertFalse(changed.hasSameArtwork(as: metadata))
+        XCTAssertNotEqual(changed.artworkDigest, metadata.artworkDigest)
         payload["artworkData"] = "invalid!"
         let invalid = try XCTUnwrap(SystemMediaSnapshot(payload))
         XCTAssertNil(invalid.artwork)
-        XCTAssertFalse(invalid.hasSameArtwork(as: metadata))
+        XCTAssertNil(invalid.artworkDigest)
     }
 
     func testRevisionPrefersContentItemIdentifier() throws {

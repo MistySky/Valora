@@ -97,28 +97,25 @@ final class LockMusicCoordinator: ObservableObject {
     /// entrance/exit, false only after the panel is actually removed.
     @Published private(set) var lyricsActive = false
     @Published var showsVolume = false
-    /// Owns the temporary activation taken while the card is on screen. The
-    /// previous policy (and the previous frontmost app) are restored conservatively
-    /// on release; see `LockActivationOwner`.
+
+    // The two windows have independent lifetimes and content. Battery
+    // updates don't affect the player, and its entrance doesn't change ink.
+    private(set) lazy var informationUpdates = PlaybackViewUpdates($informationAirPods.viewUpdates())
+    private(set) lazy var cardUpdates = PlaybackViewUpdates(
+        $visible.viewUpdates(), $appeared.viewUpdates(), $lyricsActive.viewUpdates(), $showsVolume.viewUpdates()
+    )
 
     private var state = LockMusicState()
     private var lockSpace: (any LockPresentationSpace)?
-    private var overlayWindow: (any LockPresentationWindow)?
-    private var overlayFailureReason: String?
-    private var overlayFailureAttempt: UInt64?
-    private var overlayFailureFrameKey: String?
-    private var lockAttemptGeneration: UInt64 = 0
+    private var notchSurface: LockNotchSurface?
     private var sleeping = false
     private var lastLocked: Bool?
     private var lastInformationIdentity: String?
-    private var mountedNotchNumber: Int?
     private var deadlineTask: (any LockScheduledTask)?
     private var hideTask: (any LockScheduledTask)?
     private var appearanceTask: (any LockScheduledTask)?
     private var unlockTask: (any LockScheduledTask)?
     private var neutralTask: (any LockScheduledTask)?
-    private var overlayCheckTask: (any LockScheduledTask)?
-    private var notchCheckTask: (any LockScheduledTask)?
     private var subscriptions = Set<AnyCancellable>()
     private var desktopRefreshPending = false
     private var started = false
@@ -177,12 +174,8 @@ final class LockMusicCoordinator: ObservableObject {
         let epoch = sessionEpoch
         state = LockMusicState()
         sleeping = false
-        lockAttemptGeneration = 0
-        overlayFailureAttempt = nil
-        overlayFailureFrameKey = nil
         lastLocked = nil
         lastInformationIdentity = nil
-        mountedNotchNumber = nil
         showsVolume = false
         createPanels()
         bindModel(epoch: epoch)
@@ -190,11 +183,10 @@ final class LockMusicCoordinator: ObservableObject {
         eventSource.start()
         let locked = sessionLocked()
         lastLocked = locked
-        if locked { lockAttemptGeneration &+= 1 }
-        model.isSessionLocked = locked
-        var indicator = model.lockIndicator
+        model.lockScreen.isSessionLocked = locked
+        var indicator = model.lockScreen.indicator
         if locked { indicator.forceLocked() } else { indicator.forceHidden() }
-        model.lockIndicator = indicator
+        model.lockScreen.indicator = indicator
         // Preserve early placement of the active lock surfaces on a locked launch.
         if locked { place() }
         refresh(epoch: epoch)
@@ -203,6 +195,11 @@ final class LockMusicCoordinator: ObservableObject {
     private func createPanels() {
         (panel, informationPanel) = makeCardWindows()
         if usePresentationSpace { lockSpace = spaceFactory() }
+        notchSurface = LockNotchSurface(
+            model: model, overlayWindowFactory: overlayWindowFactory,
+            notchWindowProvider: notchWindowProvider,
+            displayFrame: { [weak self] in self?.lockDisplayFrame },
+            scheduler: scheduler, lockSpace: lockSpace, usePresentationSpace: usePresentationSpace)
         applySharingType()
     }
 
@@ -213,7 +210,7 @@ final class LockMusicCoordinator: ObservableObject {
         music.setRootView(AnyView(LockMusicView(model: model, settings: model.settings, coordinator: self)))
         let information = windowFactory.makeWindow(size: CGSize(width: 360, height: 94),
                                                    level: level, ignoresMouseEvents: true)
-        information.setRootView(AnyView(LockInformationView(model: model, coordinator: self)))
+        information.setRootView(AnyView(LockInformationView(coordinator: self)))
         return (music, information)
     }
 
@@ -244,8 +241,8 @@ final class LockMusicCoordinator: ObservableObject {
             model.$title.map { _ in () }.eraseToAnyPublisher(),
             model.$artist.map { _ in () }.eraseToAnyPublisher(),
             model.$album.map { _ in () }.eraseToAnyPublisher(),
-            model.$devices.map { _ in () }.eraseToAnyPublisher(),
-            model.$mediaBundleIdentifier.map { _ in () }.eraseToAnyPublisher(),
+            model.connection.$devices.map { _ in () }.eraseToAnyPublisher(),
+            model.playbackSource.$bundleIdentifier.map { _ in () }.eraseToAnyPublisher(),
             model.settings.$nowPlayingEnabled.map { _ in () }.eraseToAnyPublisher(),
             model.settings.$bluetoothEnabled.map { _ in () }.eraseToAnyPublisher(),
             model.settings.$lockPreferences.map { _ in () }.eraseToAnyPublisher(),
@@ -254,8 +251,8 @@ final class LockMusicCoordinator: ObservableObject {
             guard let self, self.isCurrent(epoch) else { return }
             // Only merge on a settled desktop. During startup and lock transitions
             // each notification can retry a card that failed to attach to its Space.
-            let desktop = self.lastLocked == false && !self.sleeping && !self.model.isSessionLocked
-                && self.model.lockIndicator.phase == .hidden
+            let desktop = self.lastLocked == false && !self.sleeping && !self.model.lockScreen.isSessionLocked
+                && self.model.lockScreen.indicator.phase == .hidden
             if desktop {
                 guard !self.desktopRefreshPending else { return }
                 self.desktopRefreshPending = true
@@ -289,14 +286,10 @@ final class LockMusicCoordinator: ObservableObject {
     private func receiveLocked(_ value: Bool, epoch: UInt64) {
         guard isCurrent(epoch) else { return }
         NotchWindowDiagnostic.shared.recordSystemEvent(locked: value,
-            phase: String(describing: model.lockIndicator.phase))
+            phase: String(describing: model.lockScreen.indicator.phase))
         let changed = lastLocked != value
         lastLocked = value
-        if changed, value {
-            lockAttemptGeneration &+= 1
-            overlayFailureAttempt = nil
-            overlayFailureFrameKey = nil
-        }
+        if changed, value { notchSurface?.allowOverlayRetry() }
         if changed {
             let preferences = model.settings.lockPreferences
             if value, preferences.soundOnLock { sound.playLock() }
@@ -310,13 +303,13 @@ final class LockMusicCoordinator: ObservableObject {
 
         // A relock while the open glyph is still visible should return to the
         // settled badge directly; normal content has already been removed.
-        if model.lockIndicator.phase == .unlocking || model.lockIndicator.phase == .restoring {
+        if model.lockScreen.indicator.phase == .unlocking || model.lockScreen.indicator.phase == .restoring {
             unlockTask?.cancel(); unlockTask = nil
             neutralTask?.cancel(); neutralTask = nil
-            var indicator = model.lockIndicator
+            var indicator = model.lockScreen.indicator
             indicator.forceLocked()
-            model.lockIndicator = indicator
-            model.isSessionLocked = true
+            model.lockScreen.indicator = indicator
+            model.lockScreen.isSessionLocked = true
             refresh(epoch: epoch)
             return
         }
@@ -324,17 +317,17 @@ final class LockMusicCoordinator: ObservableObject {
         // Lock: keep ordinary music on screen while the existing presentation
         // collapse shrinks it. The badge is committed only after that bounded
         // collapse completes. No expanded/peek height survives into the badge.
-        var indicator = model.lockIndicator
-        model.isSessionLocked = true
+        var indicator = model.lockScreen.indicator
+        model.lockScreen.isSessionLocked = true
         if indicator.phase == .locked || indicator.phase == .locking
             || indicator.phase == .neutralizing { return }
         let token = indicator.beginLocking()
-        model.lockIndicator = indicator
+        model.lockScreen.indicator = indicator
         model.presenter.cancelPeek()
         unlockTask?.cancel(); unlockTask = nil
         let complete: () -> Void = { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
-            let current = self.model.lockIndicator
+            let current = self.model.lockScreen.indicator
             guard current.phase == .locking, current.generation == token else { return }
             // The production collapsed-player completion can be synchronous
             // for compact music. Defer the neutral geometry to the next run
@@ -343,21 +336,21 @@ final class LockMusicCoordinator: ObservableObject {
             self.neutralTask?.cancel()
             self.neutralTask = self.scheduler.schedule(after: 0) { [weak self] in
                 guard let self, self.isCurrent(epoch) else { return }
-                var neutral = self.model.lockIndicator
+                var neutral = self.model.lockScreen.indicator
                 guard neutral.phase == .locking, neutral.generation == token else { return }
                 guard neutral.beginNeutralizing() != 0 else { return }
                 let neutralToken = neutral.generation
                 self.neutralTask = nil
                 self.geometryAnimator.animate({ [weak self] in
                     guard let self, self.isCurrent(epoch) else { return }
-                    self.model.lockIndicator = neutral
+                    self.model.lockScreen.indicator = neutral
                     self.refresh(epoch: epoch)
                 }, completion: { [weak self] in
                     guard let self, self.isCurrent(epoch) else { return }
-                    var locked = self.model.lockIndicator
+                    var locked = self.model.lockScreen.indicator
                     guard locked.completeLocking(token: neutralToken) else { return }
                     withAnimation(CompactNotchMotion.appearance) {
-                        self.model.lockIndicator = locked
+                        self.model.lockScreen.indicator = locked
                         self.refresh(epoch: epoch)
                     }
                 })
@@ -371,55 +364,27 @@ final class LockMusicCoordinator: ObservableObject {
 
     private func beginUnlock(epoch: UInt64) {
         guard isCurrent(epoch) else { return }
-        switch model.lockIndicator.phase {
-        case .locking:
-            // Unlock arrived before the lock badge was committed. Cancel the
-            // old collapse completion and its queued neutral transition via
-            // generation/phase checks, then return to normal presentation.
+        switch model.lockScreen.indicator.phase {
+        case .locking, .neutralizing:
+            // An early unlock cancels the pending collapse and badge. The
+            // existing generation checks still reject their late completions.
             neutralTask?.cancel(); neutralTask = nil
-            var indicator = model.lockIndicator
+            var indicator = model.lockScreen.indicator
             indicator.forceHidden()
-            model.lockIndicator = indicator
-            model.isSessionLocked = false
-            cancelHideAndAppearance()
-            visible = false
-            appeared = false
-            lyricsActive = false
-            showsVolume = false
-            hideMusicWindows()
-            refresh(epoch: epoch)
-        case .neutralizing:
-            neutralTask?.cancel(); neutralTask = nil
-            var indicator = model.lockIndicator
-            indicator.forceHidden()
-            model.lockIndicator = indicator
-            model.isSessionLocked = false
-            // Match the other unlock phases: there is no "locked settled" card
-            // to keep, so cancel any appearance/hide schedule and remove it now.
-            cancelHideAndAppearance()
-            visible = false
-            appeared = false
-            lyricsActive = false
-            showsVolume = false
-            hideMusicWindows()
-            refresh(epoch: epoch)
+            model.lockScreen.indicator = indicator
+            model.lockScreen.isSessionLocked = false
+            removeUnlockCard(epoch: epoch)
         case .locked:
-            var indicator = model.lockIndicator
+            var indicator = model.lockScreen.indicator
             let token = indicator.beginUnlocking()
-            model.lockIndicator = indicator
+            model.lockScreen.indicator = indicator
             // The login-only music card is a hard boundary: remove/detach it
             // immediately while the notch badge remains for the unlock glyph.
-            cancelHideAndAppearance()
-            visible = false
-            appeared = false
-            lyricsActive = false
-            showsVolume = false
-            hideMusicWindows()
-            refresh(epoch: epoch)
+            removeUnlockCard(epoch: epoch)
             unlockTask?.cancel()
             unlockTask = scheduler.schedule(after: 0.8) { [weak self] in
                 guard let self, self.isCurrent(epoch) else { return }
-                var current = self.model.lockIndicator
+                var current = self.model.lockScreen.indicator
                 guard current.finishUnlockToRestoring(token: token) else { return }
                 // Keep the actual session locked and music blocked while the
                 // badge retracts to the neutral base notch.
@@ -428,15 +393,15 @@ final class LockMusicCoordinator: ObservableObject {
                 let restoreToken = current.generation
                 self.geometryAnimator.animate({ [weak self] in
                     guard let self, self.isCurrent(epoch) else { return }
-                    self.model.lockIndicator = current
+                    self.model.lockScreen.indicator = current
                     self.refresh(epoch: epoch)
                 }, completion: { [weak self] in
                     guard let self, self.isCurrent(epoch) else { return }
-                    var restored = self.model.lockIndicator
+                    var restored = self.model.lockScreen.indicator
                     guard restored.finishRestoring(token: restoreToken) else { return }
                     withAnimation(CompactNotchMotion.appearance) {
-                        self.model.lockIndicator = restored
-                        self.model.isSessionLocked = false
+                        self.model.lockScreen.indicator = restored
+                        self.model.lockScreen.isSessionLocked = false
                         self.refresh(epoch: epoch)
                     }
                 })
@@ -451,40 +416,48 @@ final class LockMusicCoordinator: ObservableObject {
         case .hidden:
             // An unlock during sleep may arrive while the badge is hidden.
             // Reconcile the actual session flag without replaying a lock edge.
-            model.isSessionLocked = false
+            model.lockScreen.isSessionLocked = false
             refresh(epoch: epoch)
         }
     }
 
+    private func removeUnlockCard(epoch: UInt64) {
+        cancelHideAndAppearance()
+        visible = false
+        appeared = false
+        lyricsActive = false
+        showsVolume = false
+        hideMusicWindows()
+        refresh(epoch: epoch)
+    }
+
     private func receiveSleep(epoch: UInt64) {
         guard isCurrent(epoch) else { return }
-        var indicator = model.lockIndicator
+        var indicator = model.lockScreen.indicator
         indicator.forceHidden()
-        model.lockIndicator = indicator
+        model.lockScreen.indicator = indicator
         sleeping = true
         unlockTask?.cancel(); unlockTask = nil
         neutralTask?.cancel(); neutralTask = nil
-        releaseOverlay()
+        notchSurface?.releaseOverlay()
         refresh(epoch: epoch)
     }
 
     private func receiveWake(epoch: UInt64) {
         guard isCurrent(epoch) else { return }
         sleeping = false
-        overlayFailureAttempt = nil
-        overlayFailureFrameKey = nil
+        notchSurface?.allowOverlayRetry()
         // Wake is reconciliation, not a replay of the animated lock edge.
-        model.isSessionLocked = lastLocked == true
-        var indicator = model.lockIndicator
+        model.lockScreen.isSessionLocked = lastLocked == true
+        var indicator = model.lockScreen.indicator
         if lastLocked == true { indicator.forceLocked() } else { indicator.forceHidden() }
-        model.lockIndicator = indicator
+        model.lockScreen.indicator = indicator
         refresh(epoch: epoch)
     }
 
     private func receiveScreensChanged(epoch: UInt64) {
         guard isCurrent(epoch) else { return }
-        overlayFailureAttempt = nil
-        overlayFailureFrameKey = nil
+        notchSurface?.allowOverlayRetry()
         for screen in additionalScreens.values { screen.failedOverlayFrame = nil }
         refresh(epoch: epoch)
     }
@@ -508,13 +481,13 @@ final class LockMusicCoordinator: ObservableObject {
         // The music card belongs to the settled locked stage only; during
         // locking/unlocking/restoring the normal or badge surface owns the
         // transition and must not be covered by a stale lock-only card.
-        state.update(locked: model.isSessionLocked && model.lockIndicator.phase == .locked,
+        state.update(locked: model.lockScreen.isSessionLocked && model.lockScreen.indicator.phase == .locked,
                      sleeping: sleeping,
                      hasTrack: model.hasTrack, playing: model.playing,
-                     identity: model.mediaBundleIdentifier + "\u{0}" + model.title + "\u{0}" + model.artist + "\u{0}" + model.album,
+                     identity: model.playbackSource.bundleIdentifier + "\u{0}" + model.title + "\u{0}" + model.artist + "\u{0}" + model.album,
                      preferences: musicPreferences, now: now)
         place()
-        syncLockIndicator()
+        notchSurface?.sync()
         refreshInformation()
         if previous != state.generation {
             deadlineTask?.cancel()
@@ -531,269 +504,10 @@ final class LockMusicCoordinator: ObservableObject {
         applyVisibility(epoch: epoch)
     }
 
-    private func syncLockIndicator() {
-        // The phase is owned by receiveLocked/receiveSleep/receiveWake. The
-        // real lock gets a dedicated top overlay; the ordinary desktop panel is
-        // only a fallback when that overlay cannot be prepared.
-        if model.lockOverlayReady {
-            if model.lockIndicator.phase == .hidden && !model.isSessionLocked {
-                releaseOverlay()
-            } else {
-                // The overlay owns the top surface. Never attach the ordinary
-                // primary to the lock Space in parallel. Active-screen changes
-                // arrive through notchWindowUpdates and only reposition the
-                // already-prepared overlay; no timers or duplicate windows.
-                repositionOverlay()
-                recordOverlayState(reason: "phase:\(model.lockIndicator.phase)")
-                detachNotchIfNeeded()
-                return
-            }
-        }
-        // Keep the ordinary primary visible during the bounded `.locking`
-        // collapse; create the isolated overlay only once the compact/music
-        // surface has reached the neutral/locked presentation boundary.
-        if model.isSessionLocked, model.lockIndicator.phase != .hidden,
-           model.lockIndicator.phase != .locking,
-           ensureOverlay() {
-            return
-        }
-        if !model.isSessionLocked || model.lockIndicator.phase == .hidden {
-            releaseOverlay()
-        }
-        updateNotchMount(wanted: model.lockIndicator.phase != .hidden)
-    }
-
-    /// Dedicated fixed-top lock overlay. It is created only for a real lock and
-    /// is only allowed to become the owner after the owned window is migrated to
-    /// exactly the target Space and verified. Failure keeps the known primary
-    /// fallback visible.
-    private func ensureOverlay() -> Bool {
-        guard model.isSessionLocked, started else { return false }
-        if model.lockOverlayReady, overlayWindow != nil { return true }
-        guard let lockSpace, let screenFrame = lockDisplayFrame else {
-            overlayFailureReason = "missing-space-or-screen"
-            return false
-        }
-        let frameKey = "\(screenFrame.origin.x),\(screenFrame.origin.y),\(screenFrame.width),\(screenFrame.height)"
-        if overlayFailureAttempt == lockAttemptGeneration, overlayFailureFrameKey == frameKey {
-            return false
-        }
-        let (window, migration) = prepareOverlay(frame: screenFrame, contents: AnyView(
-            NotchView(model: model, settings: model.settings, compactOnly: false, allowsDynamic: false, lockSurface: true)),
-            space: lockSpace)
-        let verified = (migration["ok"] as? Bool) == true
-        guard verified else {
-            let reason = migration["reason"] as? String ?? "unknown"
-            overlayFailureReason = reason
-            overlayFailureAttempt = lockAttemptGeneration
-            overlayFailureFrameKey = frameKey
-            NotchWindowDiagnostic.shared.recordOverlay(
-                reason: "failure:\(reason)",
-                phase: String(describing: model.lockIndicator.phase),
-                frame: window.frame, hostFrame: window.diagnosticHostFrame,
-                visible: window.isVisible, sessionLocked: model.isSessionLocked,
-                windowNumber: window.windowNumber,
-                space: migration)
-            window.orderOut()
-            window.clearRootView()
-            window.close()
-            model.lockOverlayReady = false
-            return false
-        }
-        window.setAlphaValue(1)
-        overlayWindow = window
-        overlayFailureReason = nil
-        overlayFailureAttempt = nil
-        overlayFailureFrameKey = nil
-        model.lockOverlayReady = true
-        window.orderFrontRegardless()
-        detachNotchIfNeeded()
-        scheduleOverlayCompositingCheck(windowNumber: window.windowNumber)
-        NotchWindowDiagnostic.shared.recordOverlay(
-            reason: "ready", phase: String(describing: model.lockIndicator.phase),
-            frame: window.frame, hostFrame: window.diagnosticHostFrame,
-            visible: window.isVisible, sessionLocked: model.isSessionLocked,
-            windowNumber: window.windowNumber, space: diagnosticSpaceSnapshot(windowNumber: window.windowNumber))
-        return true
-    }
-
-    private func prepareOverlay(frame screenFrame: CGRect, contents: AnyView, space: any LockPresentationSpace)
-        -> (any LockPresentationWindow, [String: Any]) {
-        let window = overlayWindowFactory.makeWindow(
-            size: CGSize(width: 624, height: 320),
-            level: NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1),
-            ignoresMouseEvents: true)
-        window.setRootView(contents)
-        window.setFrameOrigin(NSPoint(x: screenFrame.midX - 312,
-                                      y: screenFrame.maxY - 320))
-        // A not-yet-ordered NSWindow has no Space membership for the conservative
-        // migration precheck. Order it transparently so it joins the normal
-        // desktop Space, migrate it, then reveal only after verification. It is
-        // never visible alongside primary before `lockOverlayReady`.
-        window.setAlphaValue(0)
-        window.orderFrontRegardless()
-        let number = window.windowNumber
-        // A freshly ordered window has no Space membership yet, which is a legal
-        // starting point rather than a failure. The exclusive migration adds the
-        // owned Space and drops any user-session membership so the surface does
-        // not ride the lock/unlock zoom of the ordinary desktop.
-        let migration: [String: Any] = number > 0
-            ? space.migrateWindowNumberExclusively(number)
-            : ["ok": false, "reason": "no-window-number"]
-        return (window, migration)
-    }
-
-    private func repositionOverlay() {
-        guard let overlayWindow, let frame = lockDisplayFrame else { return }
-        let origin = NSPoint(x: frame.midX - 312, y: frame.maxY - 320)
-        if overlayWindow.frame.origin != origin { overlayWindow.setFrameOrigin(origin) }
-        recordOverlayState(reason: "reposition")
-    }
-
-    /// The owned Space only helps if the surface is really composited. Check once
-    /// per attempt and fall back to the known-visible user-session surface when
-    /// the window is definitely not on screen; no timer, no retry loop.
-    private func scheduleOverlayCompositingCheck(windowNumber: Int) {
-        overlayCheckTask?.cancel()
-        overlayCheckTask = nil
-        guard windowNumber > 0 else { return }
-        overlayCheckTask = scheduler.schedule(after: 0.25) { [weak self] in
-            guard let self, self.started, self.model.lockOverlayReady,
-                  self.overlayWindow?.windowNumber == windowNumber else { return }
-            guard NotchWindowDiagnostic.isWindowComposited(windowNumber) == false else { return }
-            self.overlayFailureReason = "not-composited"
-            self.overlayFailureAttempt = self.lockAttemptGeneration
-            self.releaseOverlay()
-            self.updateNotchMount(wanted: self.model.lockIndicator.phase != .hidden)
-        }
-    }
-
-    private func recordOverlayState(reason: String) {
-        guard NotchWindowDiagnostic.shared.isEnabled, let overlayWindow else { return }
-        NotchWindowDiagnostic.shared.recordOverlay(
-            reason: reason, phase: String(describing: model.lockIndicator.phase),
-            frame: overlayWindow.frame, hostFrame: overlayWindow.diagnosticHostFrame,
-            visible: overlayWindow.isVisible, sessionLocked: model.isSessionLocked,
-            windowNumber: overlayWindow.windowNumber,
-            space: diagnosticSpaceSnapshot(windowNumber: overlayWindow.windowNumber))
-    }
-
-    private func releaseOverlay() {
-        guard let overlayWindow else {
-            if model.lockOverlayReady { model.lockOverlayReady = false }
-            return
-        }
-        lockSpace?.detachWindowNumber(overlayWindow.windowNumber)
-        NotchWindowDiagnostic.shared.recordOverlay(
-            reason: "release", phase: String(describing: model.lockIndicator.phase),
-            frame: overlayWindow.frame, hostFrame: overlayWindow.diagnosticHostFrame,
-            visible: overlayWindow.isVisible, sessionLocked: model.isSessionLocked,
-            windowNumber: overlayWindow.windowNumber, space: diagnosticSpaceSnapshot(windowNumber: overlayWindow.windowNumber))
-        overlayWindow.orderOut()
-        overlayWindow.clearRootView()
-        overlayWindow.close()
-        self.overlayWindow = nil
-        model.lockOverlayReady = false
-    }
-
-    private func updateNotchMount(wanted: Bool) {
-        let number = notchWindowProvider()?.windowNumber
-        let current = (number ?? 0) > 0 ? number : nil
-        let before = diagnosticSpaceSnapshot(windowNumber: mountedNotchNumber ?? current)
-        if let mounted = mountedNotchNumber, mounted != current || !wanted {
-            lockSpace?.detachWindowNumber(mounted)
-            mountedNotchNumber = nil
-        }
-        if wanted, let current, mountedNotchNumber != current {
-            // Prefer the owned-Space-only mount so the panel keeps its physical
-            // top edge through the lock/unlock zoom. The known-visible add-only
-            // membership stays as the fallback when that is refused.
-            let exclusive = usePresentationSpace
-                && lockSpace?.migrateWindowNumberExclusively(current)["ok"] as? Bool == true
-            if !usePresentationSpace || exclusive || lockSpace?.attachWindowNumber(current) == true {
-                mountedNotchNumber = current
-                model.lockNotchMounted = true
-                if exclusive { scheduleNotchCompositingCheck(windowNumber: current) }
-            } else {
-                model.lockNotchMounted = false
-            }
-        } else {
-            let mounted = wanted && mountedNotchNumber != nil
-            if model.lockNotchMounted != mounted { model.lockNotchMounted = mounted }
-        }
-        recordDiagnosticSpace(reason: "notch-mount", before: before,
-                              windowNumber: current ?? mountedNotchNumber ?? 0)
-    }
-
-    private func detachNotchIfNeeded() {
-        notchCheckTask?.cancel()
-        notchCheckTask = nil
-        let mountedBefore = mountedNotchNumber
-        let before = diagnosticSpaceSnapshot(windowNumber: mountedBefore)
-        if let mounted = mountedNotchNumber { lockSpace?.detachWindowNumber(mounted) }
-        mountedNotchNumber = nil
-        if model.lockNotchMounted { model.lockNotchMounted = false }
-        recordDiagnosticSpace(reason: "notch-detach", before: before,
-                              windowNumber: mountedBefore ?? 0)
-    }
-
-    /// Same one-shot guard as the overlay: an owned-Space-only notch must prove
-    /// it is composited, otherwise the add-only membership is restored so the
-    /// lock never loses its top surface.
-    private func scheduleNotchCompositingCheck(windowNumber: Int) {
-        notchCheckTask?.cancel()
-        notchCheckTask = nil
-        guard windowNumber > 0 else { return }
-        notchCheckTask = scheduler.schedule(after: 0.25) { [weak self] in
-            guard let self, self.started, self.mountedNotchNumber == windowNumber else { return }
-            guard NotchWindowDiagnostic.isWindowComposited(windowNumber) == false else { return }
-            self.lockSpace?.detachWindowNumber(windowNumber)
-            self.mountedNotchNumber = nil
-            _ = self.lockSpace?.attachWindowNumber(windowNumber)
-            self.mountedNotchNumber = windowNumber
-            self.model.lockNotchMounted = true
-            self.recordDiagnosticSpace(reason: "notch-fallback",
-                                       before: ["reason": "not-composited"],
-                                       windowNumber: windowNumber)
-        }
-    }
-
-    private func diagnosticSpaceSnapshot(windowNumber: Int?) -> [String: Any] {
-        guard NotchWindowDiagnostic.shared.isEnabled else { return [:] }
-        guard let values = lockSpace?.diagnostic() else {
-            return ["created": false, "windowSpaces": "unknown"]
-        }
-        var result: [String: Any] = ["query": "ok"]
-        for (key, value) in values { result[String(describing: key)] = value }
-        if let windowNumber, windowNumber > 0 {
-            if let spaces = lockSpace?.windowSpaceIDs(windowNumber) {
-                result["windowSpaces"] = spaces
-            } else {
-                result["windowSpaces"] = "unknown"
-            }
-        } else {
-            result["windowSpaces"] = "unknown"
-        }
-        return result
-    }
-
-    private func recordDiagnosticSpace(reason: String, before: [String: Any], windowNumber: Int) {
-        guard NotchWindowDiagnostic.shared.isEnabled else { return }
-        let after = diagnosticSpaceSnapshot(windowNumber: windowNumber > 0 ? windowNumber : nil)
-        guard String(describing: before) != String(describing: after) else { return }
-        NotchWindowDiagnostic.shared.recordSpace(
-            reason: reason,
-            phase: String(describing: model.lockIndicator.phase),
-            sessionLocked: model.isSessionLocked,
-            windowNumber: windowNumber,
-            before: before,
-            after: after)
-    }
-
     private func refreshInformation() {
         guard started else { return }
         let preferences = model.settings.lockPreferences
-        let eligible = lockDisplayFrame != nil && model.isSessionLocked && model.lockIndicator.phase == .locked
+        let eligible = lockDisplayFrame != nil && model.lockScreen.isSessionLocked && model.lockScreen.indicator.phase == .locked
             && preferences.enabled
         // The device module's own switch is the only source. When it is off the
         // cached device list is not consulted at all, so the lock card cannot
@@ -827,14 +541,14 @@ final class LockMusicCoordinator: ObservableObject {
         let geometry = target.map {
             LockDisplayPolicy.geometry(for: $0, simulated: model.settings.forceSimulatedNotch)
         }
-        if model.lockNotchGeometry != geometry { model.lockNotchGeometry = geometry }
-        let showAdditional = model.isSessionLocked && !sleeping && model.lockIndicator.phase != .hidden
-            && model.lockIndicator.phase != .locking
+        if model.lockScreen.notchGeometry != geometry { model.lockScreen.notchGeometry = geometry }
+        let showAdditional = model.lockScreen.isSessionLocked && !sleeping && model.lockScreen.indicator.phase != .hidden
+            && model.lockScreen.indicator.phase != .locking
         reconcileAdditionalScreens(showAdditional ? Array(targets.dropFirst()) : [])
         guard let frame = lockDisplayFrame, panel != nil else {
             panel?.orderOut()
             informationPanel?.orderOut()
-            releaseOverlay()
+            notchSurface?.releaseOverlay()
             return
         }
         positionCards(music: panel, information: informationPanel, frame: frame, builtIn: target?.isBuiltIn ?? false)
@@ -867,13 +581,13 @@ final class LockMusicCoordinator: ObservableObject {
 
     private func placeAdditionalOverlay(_ screen: LockScreenWindows, frame: CGRect) {
         if let overlay = screen.overlay {
-            let origin = NSPoint(x: frame.midX - 312, y: frame.maxY - 320)
+            let origin = NotchDisplayLayout.canvas(on: frame).origin
             if overlay.frame.origin != origin { overlay.setFrameOrigin(origin) }
             return
         }
         guard let lockSpace, screen.failedOverlayFrame != frame else { return }
         let contents = AdditionalLockNotch(model: model, screen: screen)
-        let (window, migration) = prepareOverlay(frame: frame, contents: AnyView(contents), space: lockSpace)
+        let (window, migration) = overlayWindowFactory.prepareLockOverlay(frame: frame, contents: AnyView(contents), space: lockSpace)
         let exclusive = migration["ok"] as? Bool == true
         guard exclusive || lockSpace.attachWindowNumber(window.windowNumber) else {
             screen.failedOverlayFrame = frame
@@ -936,7 +650,7 @@ final class LockMusicCoordinator: ObservableObject {
     /// Space. Only an ordered card needs lyrics and the visible progress cadence.
     private func updateCardDemand() {
         let needed = state.visible && (panel.isVisible || additionalScreens.values.contains { $0.music.isVisible })
-        if model.lockMusicCardVisible != needed { model.lockMusicCardVisible = needed }
+        if model.lockScreen.musicCardVisible != needed { model.lockScreen.musicCardVisible = needed }
         // A display can disappear and return without a new entrance. During a
         // normal exit, appeared is already false and the hide task owns the row.
         if appeared, lyricsActive != needed { lyricsActive = needed }
@@ -981,16 +695,16 @@ final class LockMusicCoordinator: ObservableObject {
         appearanceTask = scheduler.schedule(after: 0.032) { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
             self.appearanceTask = nil
-            guard self.state.visible, self.model.isSessionLocked else { return }
+            guard self.state.visible, self.model.lockScreen.isSessionLocked else { return }
             self.updateCardDemand()
-            guard self.model.lockMusicCardVisible else { return }
+            guard self.model.lockScreen.musicCardVisible else { return }
             self.appeared = true
             self.lyricsActive = true
         }
     }
 
     private func present(onlyHidden: Bool = false) {
-        guard state.visible, model.isSessionLocked, !sleeping, lockDisplayFrame != nil else { return }
+        guard state.visible, model.lockScreen.isSessionLocked, !sleeping, lockDisplayFrame != nil else { return }
         for window in musicWindows where !onlyHidden || !window.isVisible {
             guard !usePresentationSpace || lockSpace?.attachWindowNumber(window.windowNumber) == true else {
                 window.orderOut()
@@ -1006,26 +720,34 @@ final class LockMusicCoordinator: ObservableObject {
         appearanceTask?.cancel(); appearanceTask = nil
     }
 
-    func stop() {
-        guard started else { return }
-        started = false
-        overlayFailureAttempt = nil
-        overlayFailureFrameKey = nil
-        sessionEpoch &+= 1
+    private func cancelSessionWork() {
         eventSource.onLocked = nil
         eventSource.onSleep = nil
         eventSource.onWake = nil
         eventSource.onScreensChanged = nil
         eventSource.stop()
         deadlineTask?.cancel(); deadlineTask = nil
-        hideTask?.cancel(); hideTask = nil
-        appearanceTask?.cancel(); appearanceTask = nil
+        cancelHideAndAppearance()
         unlockTask?.cancel(); unlockTask = nil
         neutralTask?.cancel(); neutralTask = nil
-        overlayCheckTask?.cancel(); overlayCheckTask = nil
-        notchCheckTask?.cancel(); notchCheckTask = nil
+        notchSurface?.retireChecks()
         subscriptions.removeAll()
         desktopRefreshPending = false
+    }
+
+    private func closeWindow(_ window: (any LockPresentationWindow)?) {
+        guard let window else { return }
+        window.orderOut()
+        lockSpace?.detachWindowNumber(window.windowNumber)
+        window.clearRootView()
+        window.close()
+    }
+
+    func stop() {
+        guard started else { return }
+        started = false
+        sessionEpoch &+= 1
+        cancelSessionWork()
         state.hide()
         sleeping = false
         lastLocked = nil
@@ -1033,39 +755,35 @@ final class LockMusicCoordinator: ObservableObject {
         informationAirPods = nil
         sound.stop()
         reconcileAdditionalScreens([])
-        informationPanel?.orderOut()
-        if let informationPanel {
-            lockSpace?.detachWindowNumber(informationPanel.windowNumber)
-            informationPanel.clearRootView()
-            informationPanel.close()
-        }
-        releaseOverlay()
-        detachNotchIfNeeded()
-        panel?.orderOut()
-        if let panel {
-            lockSpace?.detachWindowNumber(panel.windowNumber)
-            panel.clearRootView()
-            panel.close()
-        }
+        closeWindow(informationPanel)
+        notchSurface?.unmount()
+        notchSurface = nil
+        closeWindow(panel)
         lockSpace = nil
         visible = false
         appeared = false
         lyricsActive = false
         showsVolume = false
-        model.lockMusicCardVisible = false
-        model.isSessionLocked = false
-        var indicator = model.lockIndicator
+        model.lockScreen.musicCardVisible = false
+        model.lockScreen.isSessionLocked = false
+        var indicator = model.lockScreen.indicator
         indicator.forceHidden()
-        model.lockIndicator = indicator
+        model.lockScreen.indicator = indicator
         informationPanel = nil
         panel = nil
     }
 
     isolated deinit {
-        deadlineTask?.cancel(); hideTask?.cancel(); appearanceTask?.cancel()
-        unlockTask?.cancel(); neutralTask?.cancel()
-        overlayCheckTask?.cancel(); notchCheckTask?.cancel()
-        eventSource.stop()
+        // A dropped session must release its native resources even if stop()
+        // was missed. Only explicit stop may reset the shared, unowned model.
+        if started {
+            cancelSessionWork()
+            sound.stop()
+            for screen in additionalScreens.values { screen.close(in: lockSpace) }
+            closeWindow(informationPanel)
+            notchSurface = nil
+            closeWindow(panel)
+        }
     }
 }
 

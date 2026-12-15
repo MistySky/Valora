@@ -151,10 +151,10 @@ final class ConnectivityController {
         lastActiveAudioID = nil
         didRead = false
         batteryAlerts = DeviceBatteryAlertState()
-        model.devices = []
-        model.connectionToast = nil
-        model.connectionLowBattery = false
-        model.connectionArrivalGeneration &+= 1
+        model.connection.devices = []
+        model.connection.toast = nil
+        model.connection.lowBattery = false
+        model.connection.arrivalGeneration &+= 1
     }
 
     /// Manual/poll query entry. One in-flight query is a hard bound; a hung
@@ -264,37 +264,37 @@ final class ConnectivityController {
         lastActiveAudioID = nil
         didRead = false
         batteryAlerts = DeviceBatteryAlertState()
-        model.connectionToast = nil
-        model.connectionLowBattery = false
-        model.connectionArrivalGeneration &+= 1
+        model.connection.toast = nil
+        model.connection.lowBattery = false
+        model.connection.arrivalGeneration &+= 1
         if enabled {
-            model.devices = []
+            model.connection.devices = []
             if nativeSource, authorizationGate() {
                 systemEvents.start()
             }
             if pollingEnabled {
+                // The first read and periodic reads belong to the same enable.
+                // A later start may allow polling again before they run.
+                let poll: @MainActor @Sendable () -> Void = { [weak self, generation = queryGeneration] in
+                    guard let self, self.pollingEnabled, self.queryGeneration == generation else { return }
+                    self.refresh()
+                }
                 if deferInitialRead {
                     // @Published emits in willSet; defer only the initial read
                     // until the stored value is committed, matching the
                     // mature controller's timing.
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self, self.started,
-                                  self.model.settings.bluetoothEnabled else { return }
-                            self.refresh()
-                        }
-                    }
+                    DispatchQueue.main.async { poll() }
                 } else {
-                    refresh()
+                    poll()
                 }
-                timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.refresh() }
+                timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+                    MainActor.assumeIsolated { poll() }
                 }
             }
         } else {
-            model.devices = []
-            model.connectionToast = nil
-            model.connectionLowBattery = false
+            model.connection.devices = []
+            model.connection.toast = nil
+            model.connection.lowBattery = false
         }
     }
 
@@ -368,8 +368,8 @@ final class ConnectivityController {
         // the lock coordinator and the notch. Business decisions below always
         // run on the fresh snapshot, so arrivals, pending connections, low
         // battery edges and disconnect cleanup keep their existing timing.
-        if model.devices != devices { model.devices = devices }
-        if model.audioOutput != snapshot.output { model.audioOutput = snapshot.output }
+        if model.connection.devices != devices { model.connection.devices = devices }
+        if model.connection.outputName != snapshot.output { model.connection.outputName = snapshot.output }
         let preferences = model.settings.connectivityPreferences
 
         var lowDevice: AudioDevice?
@@ -384,17 +384,17 @@ final class ConnectivityController {
             showLowBattery(lowDevice)
         }
 
-        if let current = model.connectionToast {
+        if let current = model.connection.toast {
             if let latest = devices.first(where: { $0.id == current.id }) {
                 // Metadata/battery arriving later updates the current asset
                 // without replaying arrival or extending the fixed duration.
-                if latest != current { model.connectionToast = latest }
+                if latest != current { model.connection.toast = latest }
             } else {
                 toastGeneration &+= 1
                 toastTask?.cancel(); toastTask = nil
                 withAnimation(.spring(duration: 0.4, bounce: 0)) {
-                    model.connectionToast = nil
-                    model.connectionLowBattery = false
+                    model.connection.toast = nil
+                    model.connection.lowBattery = false
                 }
             }
         }
@@ -412,10 +412,10 @@ final class ConnectivityController {
         toastTask?.cancel()
         toastGeneration &+= 1
         let generation = toastGeneration
-        model.connectionArrivalGeneration &+= 1
-        model.connectionLowBattery = false
+        model.connection.arrivalGeneration &+= 1
+        model.connection.lowBattery = false
         withAnimation(.spring(duration: 0.45, bounce: 0.1)) {
-            model.connectionToast = device
+            model.connection.toast = device
         }
         toastTask = scheduleDismiss(generation: generation,
                                     duration: model.settings.connectivityPreferences.duration)
@@ -426,13 +426,13 @@ final class ConnectivityController {
         toastTask?.cancel()
         toastGeneration &+= 1
         let generation = toastGeneration
-        model.connectionArrivalGeneration &+= 1
+        model.connection.arrivalGeneration &+= 1
         if model.settings.connectivityPreferences.playSoundOnLowBattery {
             sound.playLowBattery()
         }
         withAnimation(.spring(duration: 0.45, bounce: 0.1)) {
-            model.connectionToast = device
-            model.connectionLowBattery = true
+            model.connection.toast = device
+            model.connection.lowBattery = true
         }
         toastTask = scheduleDismiss(generation: generation,
                                     duration: model.settings.connectivityPreferences.duration)
@@ -445,8 +445,8 @@ final class ConnectivityController {
             } catch { return }
             guard let self, !Task.isCancelled, self.toastGeneration == generation else { return }
             withAnimation(.spring(duration: 0.4, bounce: 0)) {
-                self.model.connectionToast = nil
-                self.model.connectionLowBattery = false
+                self.model.connection.toast = nil
+                self.model.connection.lowBattery = false
             }
         }
     }

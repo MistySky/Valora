@@ -93,7 +93,7 @@ final class IndependentPointerWindowStateTests: XCTestCase {
 
     func testSessionLockedBranchAssignsIgnoresOncePerScreen() {
         let ids = coordinator.verificationScreenIDs
-        model.isSessionLocked = true
+        model.lockScreen.isSessionLocked = true
         // Panel 0 is drifted before the lock branch runs; panel 1 already
         // carries the locked target.
         coordinator.verificationSetIgnoresMouseEvents(screenID: ids[0], false)

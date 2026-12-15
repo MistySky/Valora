@@ -57,8 +57,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
 
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true            // desknotch surface is now false
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true            // desknotch surface is now false
         XCTAssertFalse(model.showsMusicActivity)
         try? await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertEqual(provider.requestedTitles, ["A"])
@@ -79,16 +79,16 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 200_000_000)
         let first = model.lyrics.timeline
 
-        model.lockMusicCardVisible = true        // stays visible while locked
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true        // stays visible while locked
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 120_000_000)
-        model.isSessionLocked = false             // unlock, card hides
-        model.lockMusicCardVisible = false
+        model.lockScreen.isSessionLocked = false             // unlock, card hides
+        model.lockScreen.musicCardVisible = false
         try? await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertEqual(provider.count, 1, "same track must not be requested again")
         XCTAssertEqual(model.lyrics.timeline, first, "valid timeline must survive the crossing")
@@ -103,8 +103,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
         model.screenHidden = true
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertEqual(provider.count, 1, "lock card keeps its demand while the desktop is hidden")
         XCTAssertNotNil(model.lyrics.timeline)
@@ -121,8 +121,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertEqual(provider.requestedTitles, [])
         XCTAssertNil(model.lyrics.timeline)
@@ -137,12 +137,12 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 200_000_000)
         let count = provider.count
 
-        model.lockMusicCardVisible = false
+        model.lockScreen.musicCardVisible = false
         model.title = "C"
         try? await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertEqual(provider.count, count, "no surface → no new request")
@@ -152,8 +152,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
     func testTrackChangeWhileCardIsAbsentClearsOnlyStaleLyricsBeforeReturn() async {
         let (model, _, suite) = makeModel(showLyrics: false, lockScreenLyrics: true)
         defer { cleanup(suite) }
-        model.isSessionLocked = true
-        model.lockMusicCardVisible = true
+        model.lockScreen.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider)
         defer { controller.cancel() }
@@ -172,7 +172,7 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         XCTAssertEqual(initial, .completed)
         XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-A")
 
-        model.lockMusicCardVisible = false
+        model.lockScreen.musicCardVisible = false
         // Demand changes are delivered on the main queue. Let the unsubscribe
         // run before simulating the next complete system media snapshot.
         await withCheckedContinuation { continuation in
@@ -185,7 +185,7 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         XCTAssertNil(model.lyrics.timeline, "the hidden card must release the previous track synchronously")
         XCTAssertFalse(controller.verificationTaskIsActive)
         XCTAssertEqual(provider.count, 1)
-        model.lockMusicCardVisible = true
+        model.lockScreen.musicCardVisible = true
         XCTAssertNil(model.lyrics.timeline, "the first visible frame must not reuse A")
         let restored = await XCTWaiter.fulfillment(of: [loadedB], timeout: 2)
         XCTAssertEqual(restored, .completed)
@@ -198,17 +198,17 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         defer { cleanup(suite) }
         let provider = RecordingLyricsProvider()
         provider.slowTitles = ["A"]
-        model.isSessionLocked = true
-        model.lockMusicCardVisible = true
+        model.lockScreen.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         defer { controller.cancel() }
         controller.start()
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(model.lyrics.status, .loading)
-        model.lockMusicCardVisible = false
+        model.lockScreen.musicCardVisible = false
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(controller.verificationTaskIsActive)
-        model.lockMusicCardVisible = true
+        model.lockScreen.musicCardVisible = true
         try? await Task.sleep(for: .milliseconds(450))
         XCTAssertEqual(model.lyrics.timeline?.lines.first?.text, "line-A",
                        "a cancelled load must be eligible again when the same card returns")
@@ -223,8 +223,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         provider.slowTitles = ["A", "B"]
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         model.title = "B"
         try? await Task.sleep(nanoseconds: 30_000_000)
         model.title = "C"
@@ -242,8 +242,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider, budget: 2)
         controller.start()
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         try? await Task.sleep(nanoseconds: 200_000_000)
         settings.nowPlayingEnabled = false
         try? await Task.sleep(nanoseconds: 200_000_000)
@@ -260,7 +260,7 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         defer { cleanup(suite) }
         let provider = RecordingLyricsProvider()
         let controller = LyricsController(model: model, provider: provider)
-        model.lockMusicCardVisible = true
+        model.lockScreen.musicCardVisible = true
         let draft = SettingsDraft(defaults: settings.defaults)
         let lock = draft.binding("enableLockScreen", true)
         lock.wrappedValue = false
@@ -288,8 +288,8 @@ final class LockLyricsTrackChangeTests: XCTestCase {
         provider.slowTitles = ["A"]
         let controller = LyricsController(model: model, provider: provider, budget: 0.05)
         defer { controller.cancel() }
-        model.lockMusicCardVisible = true
-        model.isSessionLocked = true
+        model.lockScreen.musicCardVisible = true
+        model.lockScreen.isSessionLocked = true
         controller.start()
         try? await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(model.lyrics.status, .unavailable, "deadline settles as failure")

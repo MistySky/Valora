@@ -26,23 +26,23 @@ struct HolidayCalendarDescriptor: Sendable, Equatable {
     let isReadOnly: Bool
 }
 
-@MainActor
-protocol HolidayEventTransport: AnyObject {
-    var observesStoreChanges: Bool { get }
-    func holidayCalendars() -> [HolidayCalendarDescriptor]
+protocol HolidayEventTransport: AnyObject, Sendable {
+    @MainActor var observesStoreChanges: Bool { get }
+    func holidayCalendars() async -> [HolidayCalendarDescriptor]
     func events(calendarID: String, range: DateInterval) async -> [HolidayEventRecord]?
 }
 
-/// The only owner of a real EKEventStore. The provider asks the factory for
-/// this transport lazily, only after start + visible panel + authorization.
-@MainActor
-final class EventKitHolidayTransport: HolidayEventTransport {
-    nonisolated(unsafe) private let store = EKEventStore()
-    private let queue = DispatchQueue(label: "com.wangqing.valora.calendar.holiday.real", qos: .utility)
-    var observesStoreChanges: Bool { true }
+/// Store creation, discovery and queries run on the same serial executor.
+/// EventKit objects never escape it, even when a panel closes during a read.
+actor EventKitHolidayTransport: HolidayEventTransport {
+    private let queue = DispatchSerialQueue(label: "com.wangqing.valora.calendar.holiday.real", qos: .utility)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+    private lazy var store = EKEventStore()
+    nonisolated let observesStoreChanges = true
 
     func holidayCalendars() -> [HolidayCalendarDescriptor] {
-        store.calendars(for: .event).map { calendar in
+        guard !Task.isCancelled else { return [] }
+        return store.calendars(for: .event).map { calendar in
             HolidayCalendarDescriptor(
                 id: calendar.calendarIdentifier, title: calendar.title,
                 sourceTitle: calendar.source?.title ?? "",
@@ -52,18 +52,15 @@ final class EventKitHolidayTransport: HolidayEventTransport {
     }
 
     func events(calendarID: String, range: DateInterval) async -> [HolidayEventRecord]? {
-        nonisolated(unsafe) let store = self.store
-        return await queue.readUnlessCancelled {
-            guard let calendar = store.calendars(for: .event)
-                .first(where: { $0.calendarIdentifier == calendarID }) else { return nil }
-            let predicate = store.predicateForEvents(withStart: range.start, end: range.end,
-                                                    calendars: [calendar])
-            return store.events(matching: predicate).map { event in
-                HolidayEventRecord(id: event.eventIdentifier ?? UUID().uuidString,
-                                   title: event.title ?? "", start: event.startDate,
-                                   end: event.endDate, calendarID: calendar.calendarIdentifier,
-                                   calendarTitle: calendar.title)
-            }
+        guard !Task.isCancelled, let calendar = store.calendars(for: .event)
+            .first(where: { $0.calendarIdentifier == calendarID }), !Task.isCancelled else { return nil }
+        let predicate = store.predicateForEvents(withStart: range.start, end: range.end,
+                                                calendars: [calendar])
+        return store.events(matching: predicate).map { event in
+            HolidayEventRecord(id: event.eventIdentifier ?? UUID().uuidString,
+                               title: event.title ?? "", start: event.startDate,
+                               end: event.endDate, calendarID: calendar.calendarIdentifier,
+                               calendarTitle: calendar.title)
         }
     }
 }
@@ -142,10 +139,16 @@ final class HolidayProvider {
     private var markersByKey: [String: Marker] = [:]
     private var loadedRange: DateInterval?
     private var fetchTask: Task<Void, Never>?
+    /// Keep the exact grid on screen even on a cache hit or while the source
+    /// is missing. A store change must never expand a read to the old cache.
+    @ObservationIgnored private var visibleRange: DateInterval?
     /// The latest grid that still needs data, including a read already in flight.
     private var requestedRange: DateInterval?
     private var discoveryAttempted = false
     private var observer: NSObjectProtocol?
+    private let storeNotifications: NotificationCenter
+    @ObservationIgnored private var observerGeneration: UInt64 = 0
+    @ObservationIgnored private var storeRefreshQueued = false
     private let calendar: Calendar
     let authorizationCheck: () -> Bool
     private let transportFactory: @MainActor () -> HolidayEventTransport?
@@ -165,9 +168,11 @@ final class HolidayProvider {
 
     init(calendar: Calendar = .current,
          authorizationCheck: @escaping () -> Bool = { HolidayProvider.systemAuthorized() },
+         storeNotifications: NotificationCenter = .default,
          transportFactory: @escaping @MainActor () -> HolidayEventTransport? = { nil }) {
         self.calendar = calendar
         self.authorizationCheck = authorizationCheck
+        self.storeNotifications = storeNotifications
         self.transportFactory = transportFactory
         loadSolarTerms()
     }
@@ -210,6 +215,29 @@ final class HolidayProvider {
         solarTermByKey[Self.dayKey(date, calendar: calendar)]
     }
 
+    enum GridHolidays {
+        case hidden, displayDay, sourceDay
+    }
+
+    /// Choose once per grid. The display calendar can change time zones
+    /// independently of the calendar used to index the event records.
+    func gridHolidays(for display: Calendar, enabled: Bool) -> GridHolidays {
+        guard enabled else { return .hidden }
+        return display == calendar ? .displayDay : .sourceDay
+    }
+
+    func gridLabels(on date: Date, displayKey: String, holidays: GridHolidays)
+        -> (term: String?, marker: Marker?, festival: String?) {
+        let term = solarTermByKey[displayKey]
+        let key: String
+        switch holidays {
+        case .hidden: return (term, nil, nil)
+        case .displayDay: key = displayKey
+        case .sourceDay: key = Self.dayKey(date, calendar: calendar)
+        }
+        return (term, markersByKey[key], eventsByKey[key]?.first?.title)
+    }
+
     nonisolated static func systemAuthorized() -> Bool {
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess, .authorized: return true
@@ -225,12 +253,19 @@ final class HolidayProvider {
             sourceStatus = .inactive
             return
         }
-        guard !fixtureActive else { return }
-        guard !discoveryAttempted else { return }
+        guard !fixtureActive, !discoveryAttempted, !storeRefreshQueued,
+              fetchTask == nil, let transport = ensureTransport() else { return }
+        fetchTask = Task { @MainActor [weak self, transport] in
+            defer { self?.finishRead() }
+            guard self?.canAcceptRead == true else { return }
+            let calendars = await transport.holidayCalendars()
+            guard let self, self.canAcceptRead else { return }
+            self.selectSource(from: calendars)
+        }
+    }
+
+    private func selectSource(from calendars: [HolidayCalendarDescriptor]) {
         discoveryAttempted = true
-        let transport = ensureTransport()
-        guard let transport else { return }
-        let calendars = transport.holidayCalendars()
         let matched = calendars.filter {
             Self.holidayCalendarCandidate(title: $0.title, sourceTitle: $0.sourceTitle,
                                          isReadOnly: $0.isReadOnly)
@@ -239,7 +274,8 @@ final class HolidayProvider {
             selectedCalendarID = nil
             selectedCalendarTitle = nil
             sourceStatus = .inactive
-            invalidateEvents()
+            // Keep demand for the visible grid if a later notification restores the source.
+            clearEventCache()
             onHolidayDataChanged?()
             return
         }
@@ -261,7 +297,15 @@ final class HolidayProvider {
             // Fixture data is entirely local; never fall back to a real store.
             return
         }
-        if selectedCalendarID == nil { refreshSource() }
+        visibleRange = range
+        guard !storeRefreshQueued else { return }
+        if !discoveryAttempted {
+            // A blocked discovery and a blocked read both retain only the
+            // latest grid. Their completion will retry that grid once.
+            requestedRange = range
+            refreshSource()
+            return
+        }
         guard let calendarID = selectedCalendarID else { return }
         if let loadedRange, loadedRange.start <= range.start, loadedRange.end >= range.end {
             // Returning to a cached month supersedes both a late read and any
@@ -274,12 +318,7 @@ final class HolidayProvider {
         fetchTask = Task { @MainActor [weak self, transport] in
             // Even a cancelled system call owns this slot until it returns.
             // Keep the transport alive across that call, without pinning the provider.
-            defer {
-                if let self {
-                    self.fetchTask = nil
-                    if let next = self.requestedRange { self.ensureEvents(range: next) }
-                }
-            }
+            defer { self?.finishRead() }
             guard self?.needsEvents(range: range, calendarID: calendarID) == true else { return }
             let records = await transport.events(calendarID: calendarID, range: range)
             guard let self, self.needsEvents(range: range, calendarID: calendarID) else { return }
@@ -296,9 +335,17 @@ final class HolidayProvider {
         }
     }
 
+    private func finishRead() {
+        fetchTask = nil
+        if let next = requestedRange { ensureEvents(range: next) }
+    }
+
+    private var canAcceptRead: Bool {
+        !Task.isCancelled && started && panelVisible && !fixtureActive && authorizationCheck()
+    }
+
     private func needsEvents(range: DateInterval, calendarID: String) -> Bool {
-        !Task.isCancelled && started && panelVisible && !fixtureActive
-            && requestedRange == range && selectedCalendarID == calendarID && authorizationCheck()
+        requestedRange == range && selectedCalendarID == calendarID && canAcceptRead
     }
 
     /// Pure injected-fixture path for QA. It uses no EventKit store.
@@ -328,6 +375,11 @@ final class HolidayProvider {
     }
 
     func invalidateEvents() {
+        visibleRange = nil
+        clearEventCache()
+    }
+
+    private func clearEventCache() {
         fetchTask?.cancel()
         requestedRange = nil
         eventsByKey = [:]
@@ -341,6 +393,7 @@ final class HolidayProvider {
         panelVisible = visible
         if !visible {
             fetchTask?.cancel()
+            visibleRange = nil
             requestedRange = nil
             removeObserver()
             return
@@ -395,20 +448,42 @@ final class HolidayProvider {
 
     private func observeStoreIfNeeded() {
         guard observer == nil, transport?.observesStoreChanges == true else { return }
-        observer = NotificationCenter.default.addObserver(
+        let generation = observerGeneration
+        observer = storeNotifications.addObserver(
             forName: .EKEventStoreChanged, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.started, self.panelVisible,
-                      self.authorizationCheck(), !self.fixtureActive else { return }
-                self.discoveryAttempted = false
+            MainActor.assumeIsolated { self?.queueStoreRefresh(generation: generation) }
+        }
+    }
+
+    private func queueStoreRefresh(generation: UInt64) {
+        guard generation == observerGeneration, !storeRefreshQueued,
+              started, panelVisible, !fixtureActive, authorizationCheck() else { return }
+        // Reject the old response immediately, even if it is already queued on
+        // the main actor with the same calendar ID and range. Keep displayed
+        // markers until replacement data arrives or the source disappears.
+        fetchTask?.cancel()
+        requestedRange = nil
+        // Closing the panel cancels queued work, but a known change must
+        // still invalidate the cache when the same grid is opened again.
+        discoveryAttempted = false
+        storeRefreshQueued = true
+        Task { @MainActor [weak self] in
+            guard let self, generation == self.observerGeneration else { return }
+            self.storeRefreshQueued = false
+            guard self.started, self.panelVisible, !self.fixtureActive, self.authorizationCheck() else { return }
+            if let range = self.visibleRange {
+                self.ensureEvents(range: range)
+            } else {
                 self.refreshSource()
             }
         }
     }
 
     private func removeObserver() {
-        observer.map { NotificationCenter.default.removeObserver($0) }
+        observerGeneration &+= 1
+        storeRefreshQueued = false
+        observer.map { storeNotifications.removeObserver($0) }
         observer = nil
     }
 
@@ -525,6 +600,10 @@ final class HolidayProvider {
     }
 
     func detailFestivals(on date: Date) -> [Festival] {
+        detailLabels(on: date).festivals
+    }
+
+    func detailLabels(on date: Date) -> (festivals: [Festival], marker: Marker?) {
         let key = Self.dayKey(date, calendar: calendar)
         var result = eventsByKey[key] ?? []
         for arrangement in arrangementsByKey[key] ?? [] {
@@ -535,7 +614,8 @@ final class HolidayProvider {
         // Deduplicate exact repeated records without deleting two distinct
         // personal events (this list only contains selected holiday-source rows).
         var seen = Set<String>()
-        return result.filter { seen.insert("\(Self.normalize($0.title))|\($0.marker?.rawValue ?? "")").inserted }
+        let festivals = result.filter { seen.insert("\(Self.normalize($0.title))|\($0.marker?.rawValue ?? "")").inserted }
+        return (festivals, markersByKey[key])
     }
 
     nonisolated static func dayKey(_ date: Date, calendar: Calendar) -> String {

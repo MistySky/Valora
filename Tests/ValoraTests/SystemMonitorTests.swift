@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import XCTest
+import Synchronization
 @testable import Valora
 
 @MainActor
@@ -205,12 +206,14 @@ final class SystemMonitorTests: XCTestCase {
 final class GatedReader: AppMemoryReading {
     private let entered = DispatchSemaphore(value: 0)
     private let release = DispatchSemaphore(value: 0)
-    private let lock = NSLock()
-    private var gated = false
-    private var trims = 0
-    private var cached = false
-    var trimCount: Int { lock.lock(); defer { lock.unlock() }; return trims }
-    var hasCachedSample: Bool { lock.lock(); defer { lock.unlock() }; return cached }
+    private struct State {
+        var gated = false
+        var trims = 0
+        var cached = false
+    }
+    private let state = Mutex(State())
+    var trimCount: Int { state.withLock { $0.trims } }
+    var hasCachedSample: Bool { state.withLock { $0.cached } }
 
     func runningApplications() -> [AppMemoryReader.AppDescriptor] {
         [AppMemoryReader.AppDescriptor(bundleIdentifier: "test.app", name: "TestApp",
@@ -218,16 +221,16 @@ final class GatedReader: AppMemoryReading {
                                       rootPath: "/Applications/TestApp.app", icon: nil)]
     }
 
-    func startGating() { lock.lock(); gated = true; lock.unlock() }
-    func stopGating() { lock.lock(); gated = false; lock.unlock() }
+    func startGating() { state.withLock { $0.gated = true } }
+    func stopGating() { state.withLock { $0.gated = false } }
 
     func sample(applications: [AppMemoryReader.AppDescriptor]) -> AppMemoryReader.SampleResult {
-        lock.lock(); let shouldBlock = gated; lock.unlock()
+        let shouldBlock = state.withLock { $0.gated }
         if shouldBlock {
             entered.signal()
             release.wait()
         }
-        lock.lock(); cached = true; lock.unlock()
+        state.withLock { $0.cached = true }
         let rows = applications.map {
             AppMemoryReader.AppUsage(id: $0.bundleIdentifier, name: $0.name, icon: nil,
                                      bytes: 42, processCount: 1, readableCount: 1, status: .ok)
@@ -245,6 +248,6 @@ final class GatedReader: AppMemoryReading {
     }
 
     func releaseSample() { release.signal() }
-    func purge() { lock.lock(); cached = false; lock.unlock() }
-    func trimCache() { lock.lock(); trims += 1; cached = false; lock.unlock() }
+    func purge() { state.withLock { $0.cached = false } }
+    func trimCache() { state.withLock { $0.trims += 1; $0.cached = false } }
 }

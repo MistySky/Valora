@@ -30,16 +30,10 @@ enum LockDisplayPolicy {
         NSScreen.screens.map(DisplayDescriptor.init(screen:))
     }
 
-    /// Lock selection stays independent of the music display choice, but the
-    /// *shape* follows the existing "force simulated notch" switch on screens
-    /// that have no physical notch (user decision 2026-11-05). A real notch
-    /// keeps its hardware geometry regardless of the switch.
+    /// Preserve the lock screen's conservative fallback during display changes:
+    /// a positive safe area suppresses simulation even if an auxiliary area
+    /// is temporarily missing. Desktop layout passes the setting through.
     static func geometry(for display: DisplayDescriptor, simulated: Bool = false) -> NotchGeometry {
-        let hasPhysicalNotch = display.safeAreaTop > 0
-        return .calculate(screenWidth: display.frame.width, safeAreaTop: display.safeAreaTop,
-                          auxiliaryLeftWidth: display.auxiliaryLeftWidth,
-                          auxiliaryRightWidth: display.auxiliaryRightWidth,
-                          menuBarHeight: display.menuBarHeight,
-                          simulated: simulated && !hasPhysicalNotch)
+        display.notchGeometry(simulated: simulated && !(display.safeAreaTop > 0))
     }
 }

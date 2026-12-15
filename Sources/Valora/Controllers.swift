@@ -5,8 +5,8 @@ import ReferenceCore
 /// Narrow test seam for the real SystemMediaSource. Production always injects
 /// the bundled source; tests can observe start/stop and simulate stream errors.
 @MainActor
-protocol SystemMediaProviding: AnyObject {
-    var onSnapshot: (@MainActor (SystemMediaSnapshot?) -> Void)? { get set }
+protocol MediaStreamProviding: AnyObject {
+    func setFrameHandler(_ handler: MediaFrameHandler?)
     var onError: (@MainActor (String) -> Void)? { get set }
     func start()
     func stop()
@@ -14,9 +14,9 @@ protocol SystemMediaProviding: AnyObject {
                  completion: @escaping @MainActor (Bool) -> Void)
 }
 
-extension SystemMediaSource: SystemMediaProviding {}
+extension SystemMediaSource: MediaStreamProviding {}
 
-/// One-shot timer seam so the 0.25s playback anchor can be observed without a
+/// Repeating timer seam so the 0.25s playback anchor can be observed without a
 /// real run loop in tests.
 @MainActor
 protocol MediaTickToken: AnyObject {
@@ -55,11 +55,10 @@ final class TimerMediaTickScheduler: MediaTickScheduling {
 final class MediaController {
     unowned let model: AppModel
     private var tickToken: (any MediaTickToken)?
-    private let system: any SystemMediaProviding
-    private var systemSnapshot: SystemMediaSnapshot?
-    private var timeline = SystemMediaTimeline()
-    private var lyricsTimeline = SystemMediaTimeline(for: .lyrics)
-    private var systemStarted = false
+    private var tickGeneration: UInt64 = 0
+    private let system: any MediaStreamProviding
+    private var playback: PlaybackSession
+    private var activeStreamID: UUID?
     private var isActive = false
     private var retryNotBefore: TimeInterval = 0
     private let retryInterval: TimeInterval
@@ -69,23 +68,9 @@ final class MediaController {
     private var subscriptions = Set<AnyCancellable>()
     private var tick = 0
     private var commandGeneration: UInt64 = 0
-    /// Optimistic seek anchor. The thumb must stay where the user dropped it;
-    /// the adapter's pre-seek position arriving right after must not rewind it
-    /// while the seek round-trip is still in flight.
-    private struct PendingSeek {
-        var target: Double
-        var startedAt: Date
-        var deadline: TimeInterval
-        var identity: String
-    }
-    private var pendingSeek: PendingSeek?
-    private var seekGeneration: UInt64 = 0
-    private let seekConfirmationWindow: TimeInterval
-    /// A confirmed seek lands within this distance of the requested position.
-    static let seekConfirmationTolerance: Double = 1.5
 
     init(_ model: AppModel,
-         system: any SystemMediaProviding = SystemMediaSource(),
+         system: any MediaStreamProviding = SystemMediaSource(),
          retryInterval: TimeInterval = 1.0,
          tickScheduler: any MediaTickScheduling = TimerMediaTickScheduler(),
          seekConfirmationWindow: TimeInterval = 1.5) {
@@ -93,22 +78,13 @@ final class MediaController {
         self.system = system
         self.retryInterval = max(0, retryInterval)
         self.tickScheduler = tickScheduler
-        self.seekConfirmationWindow = max(0.1, seekConfirmationWindow)
+        self.playback = PlaybackSession(confirmationWindow: seekConfirmationWindow)
     }
 
     func start() {
         guard !isActive else { return }      // repeated start must not stack timers
         isActive = true
         commandGeneration &+= 1
-        system.onSnapshot = { [weak self] snapshot in self?.applySystem(snapshot) }
-        system.onError = { [weak self] error in
-            guard let self else { return }
-            // The source has already dropped its Process. Allow the existing
-            // periodic refresh to reconnect, but rate-limit failed attempts.
-            self.systemStarted = false
-            self.retryNotBefore = ProcessInfo.processInfo.systemUptime + self.retryInterval
-            self.clearMedia(error: error)
-        }
         model.settings.$nowPlayingEnabled.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] enabled in
             MainActor.assumeIsolated { self?.applyNowPlayingEnabled(enabled) }
         }.store(in: &subscriptions)
@@ -121,36 +97,48 @@ final class MediaController {
                 .combineLatest(model.$expandedShowsMonitor)
                 .map { retained, monitor in retained && !monitor }
                 .removeDuplicates().eraseToAnyPublisher(),
-            model.$lockMusicCardVisible.removeDuplicates().eraseToAnyPublisher()
+            model.lockScreen.$musicCardVisible.removeDuplicates().eraseToAnyPublisher()
         ).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.publishProgressNow() }
         }.store(in: &subscriptions)
         applyNowPlayingEnabled(model.settings.nowPlayingEnabled)
     }
 
-    /// The playback anchor only exists while the module is enabled: turning the
-    /// music switch off cancels the tick immediately, turning it back on restores
-    /// exactly one.
+    /// The adapter pushes changes independently of the presentation clock.
+    /// An enabled, connected stream may have nothing to animate for hours.
     private func applyNowPlayingEnabled(_ enabled: Bool) {
         guard isActive else { return }
         if enabled {
-            startTickIfNeeded()
             refresh()
         } else {
-            stopTick()
             invalidate()
             clearMedia()
         }
     }
 
-    private func startTickIfNeeded() {
-        guard isActive, tickToken == nil else { return }
-        tickToken = tickScheduler.schedule { [weak self] in
+    private func synchronizeClock() {
+        guard isActive, !model.previewMode, model.settings.nowPlayingEnabled else {
+            stopTick()
+            return
+        }
+        // A local play/pause command can lead the source. Keep the existing
+        // sampling policy until both agree to pause. A pending seek still
+        // needs its deadline, and sleeping displays need the wake fallback.
+        let advancing = playback.hasSource && (model.playing || playback.latest?.playing == true)
+        guard advancing || playback.hasPendingSeek || allDisplaysAsleep || activeStreamID == nil else {
+            stopTick()
+            return
+        }
+        guard tickToken == nil else { return }
+        tick = 0
+        tickToken = tickScheduler.schedule { [weak self, generation = tickGeneration] in
             MainActor.assumeIsolated {
-                guard let self, !self.model.previewMode else { return }
+                guard let self, self.tickGeneration == generation, !self.model.previewMode else { return }
                 self.updateProgressOnTick()
+                // Wake or seek expiry may have retired this clock synchronously.
+                guard self.tickGeneration == generation else { return }
                 self.tick += 1
-                if self.tick % 4 == 0 { self.refresh() }
+                if self.activeStreamID == nil, self.tick % 4 == 0 { self.refresh() }
             }
         }
     }
@@ -159,6 +147,7 @@ final class MediaController {
         guard asleep != allDisplaysAsleep else { return }
         allDisplaysAsleep = asleep
         if !asleep { publishProgressNow() }
+        synchronizeClock()
     }
 
     private func updateProgressOnTick() {
@@ -166,18 +155,18 @@ final class MediaController {
         // existing playback tick to confirm power once a second while playing,
         // and on each tick until a sleeping display comes back.
         let wasAsleep = allDisplaysAsleep
-        if wasAsleep || (systemSnapshot != nil && model.playing && tick % 4 == 0) {
+        if wasAsleep || (playback.hasSource && model.playing && tick % 4 == 0) {
             refreshDisplayPower?()
         }
         if allDisplaysAsleep {
             // A seek confirmation deadline still applies while the UI is dark.
-            if pendingSeek != nil { expirePendingSeekIfNeeded(at: Date()) }
+            if playback.hasPendingSeek { expirePendingSeekIfNeeded(at: Date()) }
             return
         }
         // A wake discovered by this tick already published the current anchor.
-        guard !wasAsleep, systemSnapshot != nil else { return }
+        guard !wasAsleep, playback.hasSource else { return }
         if !model.playing {
-            publishProgressIfChanged()
+            publishProgressNow(onlyIfChanged: true)
         } else if progressSurfaceVisible || tick % 4 == 0 {
             // 4 Hz for visible progress bars, 1 Hz for collapsed lyric anchors.
             publishProgressNow()
@@ -188,91 +177,43 @@ final class MediaController {
     /// (still mounted while expanding/collapsing) or the lock music card. The
     /// compact strip has no elapsed-dependent content.
     private var progressSurfaceVisible: Bool {
-        (model.presentation.retainsExpandedContent && !model.expandedShowsMonitor) || model.lockMusicCardVisible
+        (model.presentation.retainsExpandedContent && !model.expandedShowsMonitor) || model.lockScreen.musicCardVisible
     }
 
-    private func publishProgressNow() {
-        guard !allDisplaysAsleep, systemSnapshot != nil, !model.previewMode else { return }
+    private func publishProgressNow(onlyIfChanged: Bool = false) {
+        guard !allDisplaysAsleep, playback.hasSource, !model.previewMode else { return }
         let now = Date()
         expirePendingSeekIfNeeded(at: now)
-        publishElapsed(currentPosition(at: now), at: now)
-    }
-
-    private func publishProgressIfChanged() {
-        guard systemSnapshot != nil, !model.previewMode else { return }
-        let now = Date()
-        expirePendingSeekIfNeeded(at: now)
-        let position = currentPosition(at: now)
-        if position != model.elapsed {
-            publishElapsed(position, at: now)
+        if let sample = playback.sample(at: now, rate: model.playing ? model.playbackRate : 0,
+                                        duration: model.duration, ifChangedFrom: onlyIfChanged ? model.elapsed : nil) {
+            model.progress.set(sample)
         }
-    }
-
-    /// Position shown to the user: the optimistic seek target while a seek is
-    /// in flight, otherwise the source timeline.
-    private func currentPosition(at date: Date) -> Double {
-        if let pending = pendingSeek {
-            let rate = model.playing ? model.playbackRate : 0
-            let delta = max(0, date.timeIntervalSince(pending.startedAt))
-            return MediaProgressState.clamp(pending.target + delta * rate, duration: model.duration)
-        }
-        return timeline.position(at: date.timeIntervalSince1970)
-    }
-
-    private func publishElapsed(_ position: Double, at date: Date) {
-        guard pendingSeek == nil else {
-            model.setElapsed(position, sampledAt: date)
-            return
-        }
-        func activeHold(_ hold: DateInterval?) -> DateInterval? {
-            guard let hold, date < hold.end else { return nil }
-            return hold
-        }
-        // Both displays sample the same instant and publish once. The scrubber
-        // follows the media clock while lyrics can ride out a delayed report.
-        let lyrics = PlaybackProgress.LyricsAnchor(elapsed: lyricsTimeline.position(at: date.timeIntervalSince1970),
-                                                  correctionHold: activeHold(lyricsTimeline.correctionHold))
-        model.setElapsed(position, sampledAt: date, correctionHold: activeHold(timeline.correctionHold), lyrics: lyrics)
-    }
-
-    private func updateTimelines(_ snapshot: SystemMediaSnapshot, at date: Date, seek: SystemMediaTimeline.SeekEvent? = nil) {
-        let epoch = date.timeIntervalSince1970
-        timeline.update(snapshot, at: epoch, seek: seek)
-        lyricsTimeline.update(snapshot, at: epoch, seek: seek)
     }
 
     private func expirePendingSeekIfNeeded(at date: Date) {
-        guard let pending = pendingSeek,
-              ProcessInfo.processInfo.systemUptime >= pending.deadline else { return }
-        // No confirmation inside the window: treat the source as authoritative
-        // again instead of leaving the thumb on an unconfirmed position.
-        pendingSeek = nil
-        seekGeneration &+= 1
-        republishAuthoritativePosition(at: date)
-    }
-
-    private func republishAuthoritativePosition(at date: Date) {
-        guard let snapshot = systemSnapshot else { return }
-        updateTimelines(snapshot, at: date, seek: .restoreSource)
-        publishElapsed(timeline.position(at: date.timeIntervalSince1970), at: date)
+        guard playback.hasPendingSeek,
+              let restored = playback.expireSeek(at: date, uptime: ProcessInfo.processInfo.systemUptime) else { return }
+        model.progress.set(restored)
+        synchronizeClock()
     }
 
     private func stopTick() {
-        tickToken?.cancel()
-        tickToken = nil
+        guard let tickToken else { return }
+        tickGeneration &+= 1
+        self.tickToken = nil
+        tickToken.cancel()
     }
 
     func stop() {
         guard isActive else { return }   // repeated stop must not touch another cycle
         isActive = false
         commandGeneration &+= 1
-        stopTick()
         invalidate()
         // A restarted controller registers a fresh preference subscription; the
         // old one must be cancelled here or every cycle would process the same
         // change again (one disable → two source stops, growing per restart).
         subscriptions.removeAll()
-        system.onSnapshot = nil
+        system.setFrameHandler(nil)
         system.onError = nil
     }
 
@@ -281,57 +222,74 @@ final class MediaController {
         // still owned by this session, without calling stop() or invalidate().
         if isActive {
             tickToken?.cancel()
-            system.onSnapshot = nil
+            system.setFrameHandler(nil)
             system.onError = nil
-            if systemStarted { system.stop() }
+            if activeStreamID != nil { system.stop() }
         }
     }
 
     func invalidate() {
         commandGeneration &+= 1
-        seekGeneration &+= 1
-        pendingSeek = nil
+        stopTick()
+        // Retire both command and source callbacks before stop() can call back.
+        activeStreamID = nil
+        playback.reset()
         model.presenter.cancelPeek(reset: true)
         system.stop()
-        systemStarted = false
         retryNotBefore = 0
-        systemSnapshot = nil
-        timeline = SystemMediaTimeline()
-        lyricsTimeline = SystemMediaTimeline(for: .lyrics)
     }
 
     func refresh() {
         guard isActive, !model.previewMode, model.settings.nowPlayingEnabled else { return }
         // "System" always means the real macOS Now Playing session. There is no
         // player-selection branch in this candidate.
-        guard !systemStarted else { return }
+        guard activeStreamID == nil else { return }
         guard ProcessInfo.processInfo.systemUptime >= retryNotBefore else { return }
-        systemStarted = true
+        // A reconnect replaces the source callbacks while the playback tick
+        // continues. A queued event from an earlier stream must stay retired.
+        let streamID = UUID()
+        activeStreamID = streamID
+        system.setFrameHandler { [weak self] frame in
+            guard let self, self.activeStreamID == streamID else { return }
+            self.applySystem(frame)
+            self.synchronizeClock()
+        }
+        system.onError = { [weak self] error in
+            guard let self, self.activeStreamID == streamID else { return }
+            self.activeStreamID = nil
+            self.retryNotBefore = ProcessInfo.processInfo.systemUptime + self.retryInterval
+            self.clearMedia(error: error)
+            self.synchronizeClock()
+        }
         system.start()
+        // A reconnected source may stay silent until the next song starts.
+        synchronizeClock()
     }
 
     private func clearMedia(error: String? = nil) {
         commandGeneration &+= 1
-        seekGeneration &+= 1
-        pendingSeek = nil
+        playback.reset()
         model.presenter.mediaSessionWillEnd()
-        systemSnapshot = nil
-        timeline = SystemMediaTimeline()
-        lyricsTimeline = SystemMediaTimeline(for: .lyrics)
-        model.title = "暂无播放"; model.artist = ""; model.album = ""; model.artwork = nil
-        model.duration = 0; model.setElapsed(0, sampledAt: Date()); model.playing = false; model.playbackRate = 1
-        model.source = "系统"; model.mediaBundleIdentifier = ""
-        model.mediaCanSeek = false; model.mediaCanSkip = false; model.mediaCanControl = false
-        model.mediaRevisionIdentity = ""
-        model.mediaError = error
+        // Empty reports can repeat. Retire commands and refresh the time
+        // anchor on each one, but only publish fields that actually changed.
+        if model.title != "暂无播放" { model.title = "暂无播放" }
+        if !model.artist.isEmpty { model.artist = "" }
+        if !model.album.isEmpty { model.album = "" }
+        model.artwork = nil
+        if model.duration != 0 { model.duration = 0 }
+        model.setElapsed(0, sampledAt: Date())
+        if model.playing { model.playing = false }
+        if model.playbackRate != 1 { model.playbackRate = 1 }
+        model.playbackSource.clear(error: error)
         model.lyricsController?.mediaMetadataChanged()
         model.presenter.mediaStateChanged()
     }
 
-    private func applySystem(_ snapshot: SystemMediaSnapshot?) {
-        guard !model.previewMode, systemStarted else { return }
-        guard let snapshot else { clearMedia(); return }
-        let old = systemSnapshot
+    private func applySystem(_ frame: MediaFrame?) {
+        guard !model.previewMode else { return }
+        guard let frame else { clearMedia(); return }
+        let snapshot = frame.snapshot
+        let old = playback.latest
         let changed = snapshot.identity != old?.identity
         let authoritativeStateChanged = changed || snapshot.playing != old?.playing
             || snapshot.rate != old?.rate || snapshot.duration != old?.duration
@@ -340,34 +298,12 @@ final class MediaController {
             // pending command completion, even on the same track.
             commandGeneration &+= 1
         }
-        let now = Date()
-        expirePendingSeekIfNeeded(at: now)
-        // A snapshot that still carries the pre-seek position must not rewind
-        // the thumb; only the confirmed position (or a new track) replaces it.
-        var stalePreSeekSnapshot = false
-        let hadPendingSeek = pendingSeek != nil
-        if let pending = pendingSeek {
-            let sameTrack = snapshot.identity == pending.identity
-            let confirmed = sameTrack
-                && abs(snapshot.elapsed - pending.target) <= Self.seekConfirmationTolerance
-            if sameTrack && !confirmed {
-                stalePreSeekSnapshot = true
-            } else {
-                // The source has settled this seek or moved to another track.
-                // A delayed command failure must not reset the new lyric clock.
-                seekGeneration &+= 1
-                pendingSeek = nil
-            }
-        }
-        if !stalePreSeekSnapshot {
-            updateTimelines(snapshot, at: now, seek: hadPendingSeek ? .confirmed : nil)
-        }
-        // Playback commands and seek recovery only need the source metadata.
-        systemSnapshot = snapshot.withoutArtwork()
-        if changed && snapshot.artwork == nil { model.artwork = nil }
-        if let data = snapshot.artwork, changed || model.artwork == nil || !snapshot.hasSameArtwork(as: old) {
-            model.artwork = ArtworkImage.prepare(data)
-        }
+        // A report without a source timestamp must not start its clock after
+        // decoding. Pending seeks still expire and confirm at delivery time.
+        let anchor = playback.hasPendingSeek ? Date() : frame.receivedAt
+        expirePendingSeekIfNeeded(at: anchor)
+        let sample = playback.receive(snapshot, at: anchor)
+        model.applyArtwork(from: frame, trackChanged: changed)
         // A full source event often only updates the playback anchor. Avoid
         // republishing unchanged metadata to every view/window coordinator.
         // Compare the live model (not the previous snapshot), so authoritative
@@ -378,77 +314,67 @@ final class MediaController {
         if model.playing != snapshot.playing { model.playing = snapshot.playing }
         if model.playbackRate != snapshot.rate { model.playbackRate = snapshot.rate }
         if model.duration != snapshot.duration { model.duration = snapshot.duration }
-        if !stalePreSeekSnapshot {
-            publishElapsed(timeline.position(at: now.timeIntervalSince1970), at: now)
-        }
-        if model.source != "系统" { model.source = "系统" }
-        if model.mediaBundleIdentifier != snapshot.bundleIdentifier { model.mediaBundleIdentifier = snapshot.bundleIdentifier }
-        if model.mediaRevisionIdentity != snapshot.revisionIdentity { model.mediaRevisionIdentity = snapshot.revisionIdentity }
-        if model.mediaCanSeek != (snapshot.duration > 0) { model.mediaCanSeek = snapshot.duration > 0 }
-        if model.mediaCanSkip != !snapshot.prohibitsSkip { model.mediaCanSkip = !snapshot.prohibitsSkip }
-        if !model.mediaCanControl { model.mediaCanControl = true }
-        if model.mediaError != nil { model.mediaError = nil }
+        if let sample { model.progress.set(sample) }
+        model.playbackSource.apply(snapshot)
         model.lyricsController?.mediaMetadataChanged()
         updateSongPeek()
     }
 
     private func updateSongPeek() {
         model.presenter.mediaStateChanged()
-        let identity = model.hasTrack ? [model.source, model.mediaBundleIdentifier, model.title, model.artist, model.album].joined(separator: "\u{0}") : nil
-        if let handler = model.trackChangedHandler {
-            handler(identity)
+        let identity = model.hasTrack ? [model.playbackSource.name, model.playbackSource.bundleIdentifier, model.title, model.artist, model.album].joined(separator: "\u{0}") : nil
+        if let receiver = model.trackChangeReceiver {
+            receiver.handleTrackChanged(identity)
         } else {
             model.presenter.trackChanged(identity: identity)
         }
     }
 
-    func command(_ command: Int) {
+    func command(_ command: MediaCommand) {
         if model.previewMode {
-            if command == 2 { model.playing.toggle() }
+            if command == .playPause { model.playing.toggle() }
             return
         }
-        guard model.hasTrack, model.mediaCanControl, [2,4,5].contains(command),
-              command == 2 || model.mediaCanSkip else { return }
-        guard let snapshot = systemSnapshot else { return }
+        guard model.hasTrack, model.playbackSource.canControl,
+              command == .playPause || model.playbackSource.canSkip else { return }
+        guard let snapshot = playback.latest else { return }
         commandGeneration &+= 1
         let generation = commandGeneration
         let previousPlaying = model.playing
         // Give the button immediate, reversible feedback; the real system
         // command still runs on the bounded command queue and a failure
         // restores the actual state.
-        if command == 2 { model.playing.toggle() }
-        system.perform(["send", String(command)], expected: snapshot, requireSameTrack: false) { [weak self] ok in
+        if command == .playPause {
+            model.playing.toggle()
+            synchronizeClock()
+        }
+        system.perform(["send", String(command.rawValue)], expected: snapshot, requireSameTrack: false) { [weak self] ok in
             guard let self, generation == self.commandGeneration else { return }
             if !ok {
-                if command == 2 { self.model.playing = previousPlaying }
-                self.model.mediaError = "播放来源已改变或未接受控制，请重试。"
+                if command == .playPause {
+                    self.model.playing = previousPlaying
+                    self.synchronizeClock()
+                }
+                self.model.playbackSource.error = "播放来源已改变或未接受控制，请重试。"
             }
         }
     }
 
     func seek(_ seconds: Double) {
-        guard seconds.isFinite, model.previewMode || model.mediaCanSeek else { return }
+        guard seconds.isFinite, model.previewMode || model.playbackSource.canSeek else { return }
         let target = MediaProgressState.clamp(seconds, duration: model.duration)
         if model.previewMode { model.elapsed = target; return }
-        guard let micros = Self.seekMicros(target) else { return }
-        guard let snapshot = systemSnapshot else { return }
-        let now = Date()
-        seekGeneration &+= 1
-        let generation = seekGeneration
-        // The dragged position is shown immediately, like the volume path's
-        // local target; the source confirmation (or failure/timeout) is what
-        // may move it afterwards.
-        pendingSeek = PendingSeek(target: target, startedAt: now,
-                                  deadline: ProcessInfo.processInfo.systemUptime + seekConfirmationWindow,
-                                  identity: snapshot.identity)
-        model.setElapsed(target, sampledAt: now)
-        model.mediaError = nil
-        system.perform(["seek", String(micros)], expected: snapshot, requireSameTrack: true) { [weak self] ok in
-            guard let self, generation == self.seekGeneration else { return }
-            guard !ok else { return }
-            self.pendingSeek = nil
-            self.republishAuthoritativePosition(at: Date())
-            self.model.mediaError = "当前歌曲已改变或未接受进度调整，请重试。"
+        guard let micros = Self.seekMicros(target),
+              let seek = playback.beginSeek(to: target, at: Date(),
+                                            uptime: ProcessInfo.processInfo.systemUptime) else { return }
+        model.progress.set(seek.sample)
+        model.playbackSource.error = nil
+        synchronizeClock()
+        system.perform(["seek", String(micros)], expected: seek.source, requireSameTrack: true) { [weak self, id = seek.id] ok in
+            guard !ok, let self, let restored = self.playback.failSeek(id, at: Date()) else { return }
+            self.model.progress.set(restored)
+            self.synchronizeClock()
+            self.model.playbackSource.error = "当前歌曲已改变或未接受进度调整，请重试。"
         }
     }
 
