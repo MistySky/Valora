@@ -83,16 +83,14 @@ frameworks.mkdir()
 
 shutil.copy2(binary, exe / 'Valora')
 (exe / 'Valora').chmod(0o755)
-# Confirmed user-supplied icon set. The light .icns is the effective bundle
-# icon; the complete light/dark PNG/iconset/icns originals stay in
-# Resources/AppIcons for traceability. No automatic appearance switching.
-icon_source = ROOT / 'Resources/AppIcons/light/Velora-light.icns'
-if not icon_source.exists():
-    raise SystemExit('Missing confirmed light icon: ' + str(icon_source))
+# 小听 · 白橙 is the application icon in both appearances.
+icon_source = ROOT / 'Resources/AppIcons/Listener/Valora-Listener-Ivory.icns'
+if not icon_source.is_file():
+    raise SystemExit('Missing application icon: ' + str(icon_source))
 shutil.copy2(icon_source, resources / 'AppIcon.icns')
 
-# Borderless template ribbon V; app icon remains the color .icns.
-menubar_icon_source = ROOT / 'Resources/MenuBarIcon-User-v11/MenuBarIcon.png'
+# 小听 · 微倾 uses a separate monochrome mask for each backing scale.
+menubar_icon_source = ROOT / 'Resources/MenuBarIcon-Listener/MenuBarIcon.png'
 for name in ['MenuBarIcon.png', 'MenuBarIcon@2x.png', 'MenuBarIcon@3x.png']:
     source = menubar_icon_source.parent / name
     if not source.is_file():

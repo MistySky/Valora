@@ -9,12 +9,16 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.2 release](https://github.com/MistySky/Valora/releases/tag/v2.0.2).
+- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.3 release](https://github.com/MistySky/Valora/releases/tag/v2.0.3).
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
 
 ## Scope
+
+### 2.0.3
+
+Valora pairs the 小听 · 白橙 app icon with the 小听 · 微倾 menu bar icon. App behavior is unchanged from 2.0.2.
 
 ### 2.0.2
 
@@ -48,9 +52,9 @@ System Monitor, About. See `AGENTS.md` for the current per-page contract.
 
 ## Branding
 
-- App icon: the user-confirmed coloured icns.
-- Menu bar: `Resources/MenuBarIcon-User-v11`, system template, 20×13.64 pt
-  visible on a 22×18 pt canvas.
+- [小听 · 白橙](Resources/AppIcons/Listener/Valora-Listener-Ivory.icns) is the full-color application icon.
+- [小听 · 微倾](Resources/MenuBarIcon-Listener/) is a separate 22×18 pt menu bar template.
+  macOS tints its 1×, 2× and 3× PNGs to match the menu bar.
 
 ## Build
 

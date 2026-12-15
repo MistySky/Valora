@@ -639,7 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuBarModules?.refreshCalendarHolidays()
     }
 
-    /// Borderless ribbon V alpha mask; macOS supplies the menu-bar tint.
+    /// macOS tints the tilted Listener mask to match the menu bar.
     private func statusBarImage() -> NSImage {
         let size = NSSize(width: 22, height: 18)
         let image = NSImage(size: size)
