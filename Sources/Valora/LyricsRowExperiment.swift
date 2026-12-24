@@ -57,24 +57,28 @@ struct DesktopLyricsRow: View {
     var rowHeight: CGFloat = 32
     var showsNote: Bool = true
     var horizontalInset: CGFloat = 18
-    var centersNoteWhenEmpty: Bool = false
     var auditRole: String = "active"
-    /// Independent presentation condition. Lock-screen callers must not use
-    /// the desktop notch visibility flag.
-    var active: Bool? = nil
 
     var body: some View {
-        #if VALORA_LYRICS_EXPERIMENT
-        ExperimentalDesktopLyricsView(model: model, width: width, rowHeight: rowHeight,
-                                      showsNote: showsNote, horizontalInset: horizontalInset,
-                                      centersNoteWhenEmpty: centersNoteWhenEmpty,
-                                      auditRole: auditRole,
-                                      active: active ?? model.notchSurfaceOnScreen)
-        #else
-        CompactLyricsView(model: model, width: width, rowHeight: rowHeight,
-                          showsNote: showsNote, horizontalInset: horizontalInset,
-                          centersNoteWhenEmpty: centersNoteWhenEmpty, auditRole: auditRole)
-        #endif
+        // A missing timeline needs no playback clock. Once timed lyrics arrive,
+        // keep the renderer alive through gaps so it can advance to the next line.
+        if model.lyrics.hasTimedLyrics, model.lyrics.timeline?.lines.isEmpty == false {
+            #if VALORA_LYRICS_EXPERIMENT
+            ExperimentalDesktopLyricsView(model: model, width: width, rowHeight: rowHeight,
+                                          showsNote: showsNote, horizontalInset: horizontalInset,
+                                          centersNoteWhenEmpty: true, auditRole: auditRole)
+            #else
+            CompactLyricsView(model: model, width: width, rowHeight: rowHeight,
+                              showsNote: showsNote, horizontalInset: horizontalInset,
+                              centersNoteWhenEmpty: true, auditRole: auditRole)
+            #endif
+        } else {
+            LyricsNoteIcon(accent: model.lyricsAccentColor)
+                .frame(width: max(1, width), height: rowHeight)
+                .padding(.horizontal, horizontalInset)
+                .accessibilityLabel("歌词")
+                .accessibilityIdentifier("compact.lyrics")
+        }
     }
 }
 
@@ -551,8 +555,9 @@ struct ExperimentalDesktopLyricsView: View {
     /// change gets one asymmetric offset/opacity transition; the parent
     /// animates intrinsic width and alignment in the same transaction.
     private var keyedRow: some View {
-        HStack(spacing: 5) {
-            if showsNote { noteIcon }
+        let noteOnly = centersNoteWhenEmpty && (host.displayedLine?.text.isEmpty ?? true)
+        return HStack(spacing: noteOnly ? 0 : 5) {
+            if showsNote || noteOnly { LyricsNoteIcon(accent: model.lyricsAccentColor) }
             if !model.lyrics.hasTimedLyrics {
                 if !centersNoteWhenEmpty {
                     Color.clear.frame(width: availableWidth, height: 17)
@@ -574,7 +579,7 @@ struct ExperimentalDesktopLyricsView: View {
                         .frame(width: resolvedWidth, height: 17, alignment: .topLeading)
                         .clipped()
                 }
-                .frame(width: max(1, effectiveWidth), height: 17, alignment: .topLeading)
+                .frame(width: noteOnly ? 0 : max(1, effectiveWidth), height: 17, alignment: .topLeading)
             }
         }
         .foregroundStyle(.gray)
@@ -618,7 +623,7 @@ struct ExperimentalDesktopLyricsView: View {
 
     private var experimentRow: some View {
         HStack(spacing: 5) {
-            if showsNote { noteIcon }
+            if showsNote { LyricsNoteIcon(accent: model.lyricsAccentColor) }
             if !model.lyrics.hasTimedLyrics {
                 if !centersNoteWhenEmpty {
                     Color.clear.frame(width: availableWidth, height: 17)
@@ -654,11 +659,6 @@ struct ExperimentalDesktopLyricsView: View {
         .accessibilityIdentifier("compact.lyrics")
     }
 
-    private var noteIcon: some View {
-        Image(systemName: "music.note")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color(nsColor: model.lyricsAccentColor))
-    }
 }
 
 /// Holds the frozen outgoing line between the renderer's two synchronous

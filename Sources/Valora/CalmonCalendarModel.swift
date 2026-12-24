@@ -142,12 +142,17 @@ final class CalmonCalendarModel {
     // MARK: - Navigation
 
     func resetToToday() {
-        let date = now()
-        today = calendar.startOfDay(for: date)
-        visibleMonth = Self.monthStart(for: date, calendar: calendar)
-        selectedDate = today
-        rebuild()
+        selectToday()
         refreshCalendarHolidays()
+    }
+
+    private func selectToday() {
+        let start = calendar.startOfDay(for: now())
+        guard start != today || showsTodayButton else { return }
+        today = start
+        visibleMonth = Self.monthStart(for: start, calendar: calendar)
+        selectedDate = start
+        rebuild()
     }
 
     func goToPreviousMonth() { changeMonth(by: -1) }
@@ -436,7 +441,11 @@ final class CalmonCalendarModel {
         if started { stop() }
     }
 
-    func setPanelVisibility(panel: Bool, calendarModule: Bool) {
+    func setPanelVisibility(panel: Bool, calendarModule: Bool, switchingAnchor: Bool = false) {
+        if panel && calendarModule && !(panelVisible && calendarModuleVisible) && !switchingAnchor {
+            // Restore the current grid before the holiday provider requests its range.
+            selectToday()
+        }
         panelVisible = panel
         calendarModuleVisible = calendarModule
         provider.setPanelVisible(panel && calendarModule)

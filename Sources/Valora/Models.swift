@@ -296,7 +296,7 @@ final class AppModel: ObservableObject {
 
     var expandedSize: CGSize { notchGeometry.expanded }
     // The expanded lyric row is 32pt tall with 8pt of player stack spacing.
-    var expandedLyricsHeightAddition: CGFloat { showsLyricsInExpanded ? 40 : 0 }
+    var expandedLyricsHeightAddition: CGFloat { reservesDesktopLyricsSlot ? 40 : 0 }
 
     var hasIdleStatusLocation: Bool {
         return !notchGeometry.hasPhysicalNotch && !isSessionLocked && !isLockStage
@@ -399,32 +399,23 @@ final class AppModel: ObservableObject {
         settings.nowPlayingEnabled && settings.musicPreferences.showLyrics
             && showsMusicActivity && lyrics.hasTimedLyrics
     }
-    private var compactLyricsVisible: Bool {
-        lyricsAvailable && (!isSessionLocked || isLockTransitioning)
-            && !expanded
-            && settings.showNotch && !screenHidden && connectionToast == nil
-    }
     var usesInlineLyrics: Bool {
         inlineLyricsDisplayEligible && !notchGeometry.hasPhysicalNotch
     }
-    var showsInlineLyrics: Bool { compactLyricsVisible && usesInlineLyrics }
-    /// The compact/inline lyric slot is a presentation geometry decision, not
-    /// a content-availability decision. It stays reserved while the lyrics
-    /// master switch is on and the ordinary music surface is visible, even if
-    /// lyrics are loading, missing, failed or between lines. Content remains
-    /// gated by `showsCompactLyrics` / `showsInlineLyrics`.
+    /// Keep the same desktop footprint while the track is visible. Only the
+    /// contents of the slot depend on the lyric request or playback position.
+    var reservesDesktopLyricsSlot: Bool {
+        settings.musicPreferences.showLyrics && showsMusicActivity && settings.showNotch && !screenHidden
+    }
     private var compactLyricsSlotVisible: Bool {
-        settings.nowPlayingEnabled && settings.musicPreferences.showLyrics
-            && showsMusicActivity
-            && (!isSessionLocked || isLockTransitioning)
-            && !expanded
-            && settings.showNotch && !screenHidden && connectionToast == nil
+        reservesDesktopLyricsSlot && !expanded && connectionToast == nil
     }
     var reservesCompactLyricsSlot: Bool { compactLyricsSlotVisible && !usesInlineLyrics }
     var reservesInlineLyricsSlot: Bool { compactLyricsSlotVisible && usesInlineLyrics }
     var inlineLyricsWidthAddition: CGFloat { reservesInlineLyricsSlot ? 16 : 0 }
-    var showsCompactLyrics: Bool { compactLyricsVisible && !usesInlineLyrics }
-    var showsLyricsInExpanded: Bool { lyricsAvailable && settings.showNotch && !screenHidden }
+    var showsInlineLyrics: Bool { reservesInlineLyricsSlot && lyrics.hasTimedLyrics }
+    var showsCompactLyrics: Bool { reservesCompactLyricsSlot && lyrics.hasTimedLyrics }
+    var showsLyricsInExpanded: Bool { reservesDesktopLyricsSlot && lyrics.hasTimedLyrics }
     var currentLyricLine: LyricLine? {
         guard lyricsAvailable, let timeline = lyrics.timeline else { return nil }
         return timeline.line(at: progress.snapshot.lyrics.elapsed)

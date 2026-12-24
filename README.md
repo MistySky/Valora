@@ -9,7 +9,7 @@ lyrics feature.
   migration and lock/device plumbing), `Valora` (AppKit/SwiftUI app)
 - Media source: the system Now Playing session only, read through the bundled
   adapter. No per-player branches.
-- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.2 release](https://github.com/MistySky/Valora/releases/tag/v2.0.2).
+- The arm64 DMG uses the `Valora Self-Signed` identity and is distributed without Apple notarization. Download the DMG and its checksums from the [Valora 2.0.5 release](https://github.com/MistySky/Valora/releases/tag/v2.0.5).
 - Lyrics now keep their place when the system assigns a new item identifier during the same song. Word highlighting continues at playback speed through an isolated, one-second-late progress report.
 - The AirPods connection indicator uses earbud readings when they arrive. AirPods Max uses its whole-device battery level.
 - Includes the accepted notch input ownership fix and restoration of calendar/menu-bar item visibility after relaunch.
@@ -21,6 +21,14 @@ lyrics feature.
 When lyrics are enabled, Valora checks the local cache and searches QQ Music first. A failed request moves straight to the next source without retrying. If word timing is missing, Valora tries LRCLIB, Kugou and NetEase Cloud Music in order. If timed lines are already available, Valora skips the line-only Kugou lookup. These lookups send the title and artist to the queried services. Kugou also receives the track duration when available. Valora uses anonymous requests without account cookies.
 
 Timed lines can appear while the search for word timing continues. Some sources time whole phrases. Valora uses the supplied timestamps and keeps line timing when no better match is available. Changing tracks cancels pending lookups.
+
+### 2.0.4
+
+When desktop lyrics are enabled, the player keeps the lyric row in place while a song is active. A centered music note fills the space during loading, when lyrics are unavailable and between lines. The menu bar calendar opens on today's date and month each time.
+
+### 2.0.3
+
+Valora pairs the 小听 · 白橙 app icon with the 小听 · 微倾 menu bar icon. App behavior is unchanged from 2.0.2.
 
 ### 2.0.2
 
@@ -54,9 +62,9 @@ System Monitor, About. See `AGENTS.md` for the current per-page contract.
 
 ## Branding
 
-- App icon: the user-confirmed coloured icns.
-- Menu bar: `Resources/MenuBarIcon-User-v11`, system template, 20×13.64 pt
-  visible on a 22×18 pt canvas.
+- [小听 · 白橙](Resources/AppIcons/Listener/Valora-Listener-Ivory.icns) is the full-color application icon.
+- [小听 · 微倾](Resources/MenuBarIcon-Listener/) is a separate 22×18 pt menu bar template.
+  macOS tints its 1×, 2× and 3× PNGs to match the menu bar.
 
 ## Build
 

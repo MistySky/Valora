@@ -281,10 +281,10 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
     func showCalendarPanel() { showSharedPanel(.calendar) }
 
     private func showSharedPanel(_ module: MenuBarModule) {
-        guard started, sharedItem(for: module) != nil else { return }
-        switch Self.panelRouteDecision(isShown: sharedPopover.isShown,
-                                       lastOpened: lastOpenedModule,
-                                       clicked: module) {
+        guard started, let button = sharedItem(for: module)?.button else { return }
+        let route = Self.panelRouteDecision(isShown: sharedPopover.isShown,
+                                            lastOpened: lastOpenedModule, clicked: module)
+        switch route {
         case .close:
             sharedPopover.performClose(nil)
             return
@@ -294,8 +294,11 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
             break
         }
         lastOpenedModule = module
-        guard let item = sharedItem(for: module) else { return }
-        let screen = item.button?.window?.screen ?? NSScreen.main
+        // Size the first frame from today's grid, even after browsing a taller month.
+        if calendarVisible {
+            calendar.setPanelVisibility(panel: true, calendarModule: true, switchingAnchor: route == .switchAnchor)
+        }
+        let screen = button.window?.screen ?? NSScreen.main
         let maxHeight = (screen?.visibleFrame.height ?? 800) * 0.8
         let host = NSHostingController(rootView: CalendarMonitorSharedView(
             monitor: monitor, calendar: calendar,
@@ -304,13 +307,11 @@ final class MenuBarModuleController: NSObject, NSPopoverDelegate {
             onClose: { [weak self] in self?.sharedPopover.performClose(nil) }))
         host.sizingOptions = [.preferredContentSize]
         sharedPopover.contentViewController = host
-        guard let button = item.button else { return }
         sharedPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         sharedPopover.contentViewController?.view.window?.makeKey()
         NSApp.activate(ignoringOtherApps: true)
         panelShowCount += 1
         if systemMonitorVisible { monitor.setPanelVisible(true) }
-        if calendarVisible { calendar.setPanelVisibility(panel: true, calendarModule: true) }
     }
 
     private func sharedItem(for module: MenuBarModule) -> NSStatusItem? {

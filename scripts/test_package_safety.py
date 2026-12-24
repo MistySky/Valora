@@ -87,9 +87,9 @@ class PackageSafetyTests(TestCase):
         return path
 
     def seed_resources(self):
-        self.file("Resources/AppIcons/light/Velora-light.icns")
+        self.file("Resources/AppIcons/Listener/Valora-Listener-Ivory.icns")
         for scale in ("", "@2x", "@3x"):
-            self.file(f"Resources/MenuBarIcon-User-v11/MenuBarIcon{scale}.png")
+            self.file(f"Resources/MenuBarIcon-Listener/MenuBarIcon{scale}.png")
         self.file("Resources/AirPods/device.mp4")
         for name in ("lock", "unlock", "low-battery"):
             self.file(f"Resources/Sounds/{name}.caf")
@@ -197,7 +197,7 @@ class PackageSafetyTests(TestCase):
         self.allocate.assert_not_called()
 
     def test_zero_length_menu_icon_fails_before_signing(self):
-        self.file("Resources/MenuBarIcon-User-v11/MenuBarIcon@2x.png", b"")
+        self.file("Resources/MenuBarIcon-Listener/MenuBarIcon@2x.png", b"")
         with self.assertRaisesRegex(SystemExit, "empty package input"):
             self.build()
         self.assertEqual(self.signed, [])

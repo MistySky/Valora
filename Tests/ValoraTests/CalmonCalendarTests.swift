@@ -117,6 +117,54 @@ final class CalmonCalendarTests: XCTestCase {
         XCTAssertEqual(model.menuBarText, "10月26日 周一")
     }
 
+    func testReopeningPanelSelectsTodayAndClearsThePreviousDetail() {
+        let now = date(2026, 12, 15)
+        let model = CalmonCalendarModel(calendar: makeCalendar(), now: { now })
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        model.select(date(2026, 12, 18))
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        XCTAssertTrue(model.showsTodayButton)
+        XCTAssertEqual(model.detail?.date, makeCalendar().startOfDay(for: date(2026, 12, 18)))
+
+        model.setPanelVisibility(panel: false, calendarModule: true)
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        XCTAssertFalse(model.showsTodayButton)
+        XCTAssertEqual(model.selectedDate, makeCalendar().startOfDay(for: now))
+        XCTAssertEqual(model.detail?.date, model.selectedDate)
+        XCTAssertEqual(model.weeks.flatMap(\.days).filter(\.isSelected).map(\.date), [model.today])
+    }
+
+    func testReopeningAfterYearChangeUsesCurrentDayAndMonthWithoutNotifications() {
+        var now = date(2026, 12, 31)
+        let model = CalmonCalendarModel(calendar: makeCalendar(), now: { now })
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        model.goToPreviousYear()
+        model.setPanelVisibility(panel: false, calendarModule: true)
+        now = date(2027, 1, 1)
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        XCTAssertEqual(model.monthTitle, "2027年1月")
+        XCTAssertEqual(model.today, makeCalendar().startOfDay(for: now))
+        XCTAssertEqual(model.detail?.date, model.today)
+        XCTAssertFalse(model.showsTodayButton)
+        XCTAssertTrue(model.weeks.flatMap(\.days).contains { $0.isToday && $0.isSelected && $0.isCurrentMonth })
+    }
+
+    func testSwitchingSharedPanelAnchorsKeepsBrowsingUntilDismissed() {
+        let now = date(2026, 12, 15)
+        let model = CalmonCalendarModel(calendar: makeCalendar(), now: { now })
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        model.goToNextMonth()
+        let chosen = model.selectedDate
+        model.setPanelVisibility(panel: false, calendarModule: true)
+        model.setPanelVisibility(panel: true, calendarModule: true, switchingAnchor: true)
+        XCTAssertEqual(model.selectedDate, chosen)
+        XCTAssertEqual(model.monthTitle, "2027年1月")
+        model.setPanelVisibility(panel: false, calendarModule: true)
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        XCTAssertEqual(model.monthTitle, "2026年12月")
+        XCTAssertEqual(model.selectedDate, model.today)
+    }
+
     func testMondayAndWeekendFlags() {
         let model = CalmonCalendarModel(calendar: makeCalendar(), now: { self.date(2026, 9, 19) })
         XCTAssertEqual(model.orderedWeekdayIsWeekend,

@@ -2,6 +2,16 @@ import AppKit
 import SwiftUI
 import ReferenceCore
 
+struct LyricsNoteIcon: View {
+    let accent: NSColor
+
+    var body: some View {
+        Image(systemName: "music.note")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color(nsColor: accent))
+    }
+}
+
 /// Compact lyric row inside the existing QuickPeek boundary. A single local
 /// TimelineView supplies both line selection and word fill/reading offset, so
 /// the 0.25s global media sample never selects a different line than the
@@ -13,8 +23,7 @@ struct CompactLyricsView: View {
     var rowHeight: CGFloat = 32
     var showsNote: Bool = true
     var horizontalInset: CGFloat = 18
-    /// Lock-card empty-line layout: show the note alone in the middle instead
-    /// of the left-aligned note + blank text area used by the notch strip.
+    /// Center a solitary note during the lead-in and between lines.
     var centersNoteWhenEmpty: Bool = false
     /// QA-only role tag; production views use the default active role.
     var auditRole: String = "active"
@@ -59,8 +68,9 @@ struct CompactLyricsView: View {
         LyricsFrameProbe.record(role: auditRole, elapsed: elapsed,
                                 lineStart: line?.start, wordIndex: current?.index)
         #endif
-        return HStack(spacing: 5) {
-            if showsNote { noteIcon }
+        let noteOnly = centersNoteWhenEmpty && (line?.text.isEmpty ?? true)
+        return HStack(spacing: noteOnly ? 0 : 5) {
+            if showsNote || noteOnly { LyricsNoteIcon(accent: model.lyricsAccentColor) }
             if let line, let metrics = frame.metrics {
                 LyricsLineContent(line: line, metrics: metrics, availableWidth: availableWidth,
                                   accent: model.lyricsAccentColor, elapsed: elapsed,
@@ -80,12 +90,6 @@ struct CompactLyricsView: View {
         .accessibilityLabel(frame.label)
         .accessibilityIdentifier("compact.lyrics")
         .animation(.easeInOut(duration: 0.2), value: frame.key)
-    }
-
-    private var noteIcon: some View {
-        Image(systemName: "music.note")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color(nsColor: model.lyricsAccentColor))
     }
 
     var body: some View {
