@@ -250,6 +250,110 @@ extension CalendarHolidayParityTests {
                        "a late result after hide must not repopulate holiday data")
         provider.stop()
     }
+
+    func testReturningToCachedMonthPreservesGridAndDetailAndDropsQueuedMonths() async {
+        let gate = GatedHolidayTransport()
+        let provider = HolidayProvider(calendar: calendar(), authorizationCheck: { true }, transportFactory: { gate })
+        let today = date(1)
+        let model = CalmonCalendarModel(provider: provider, calendar: calendar(), now: { today },
+                                        readGate: { true }, preview: true)
+        model.start()
+        defer { model.stop() }
+        model.setPanelVisibility(panel: true, calendarModule: true)
+        await gate.waitForRead(1)
+        await gate.finishNext(with: [record("国庆节（休）", from: 1, to: 8)])
+        XCTAssertEqual(model.detail?.marker, .holiday)
+        let revision = provider.revision
+
+        model.goToNextMonth()
+        await gate.waitForRead(2)
+        model.goToPreviousMonth()
+        await gate.finishNext(with: [])
+        XCTAssertEqual(model.selectedDate, today)
+        XCTAssertEqual(model.detail?.marker, .holiday)
+        XCTAssertEqual(model.weeks.flatMap(\.days).first { $0.date == today }?.badge, .holiday)
+        XCTAssertEqual(provider.revision, revision)
+
+        model.goToNextMonth()
+        await gate.waitForRead(3)
+        model.goToNextMonth() // December waits behind November.
+        model.select(today)
+        await gate.finishNext(with: [])
+        XCTAssertEqual(gate.readCount, 3, "Returning to October must also withdraw December")
+        XCTAssertEqual(model.detail?.marker, .holiday)
+        XCTAssertEqual(provider.revision, revision)
+    }
+
+    func testReleasingStartedCalendarClosesItsHolidaySource() {
+        let provider = HolidayProvider.nonReading()
+        let now = date(1)
+        var model: CalmonCalendarModel? = CalmonCalendarModel(
+            provider: provider, calendar: calendar(), now: { now })
+        weak let released = model
+        model?.start()
+        provider.applyFixture(records: [record("国庆节", from: 1, to: 2)],
+                              range: DateInterval(start: now, end: date(2)))
+        XCTAssertTrue(provider.hasHolidayCalendar)
+        model = nil
+        XCTAssertNil(released)
+        XCTAssertFalse(provider.hasHolidayCalendar)
+        XCTAssertTrue(provider.detailFestivals(on: now).isEmpty)
+    }
+
+    func testStoppedProviderReleasesBeforeHolidayReadReturns() async {
+        let gate = GatedHolidayTransport()
+        var provider: HolidayProvider? = HolidayProvider(calendar: calendar(), authorizationCheck: { true },
+                                                       transportFactory: { gate })
+        weak let owner = provider
+        var publications = 0
+        provider?.onHolidayDataChanged = { publications += 1 }
+        provider?.start()
+        provider?.setPanelVisible(true)
+        provider?.ensureEvents(range: DateInterval(start: date(1), duration: 31 * 86_400))
+        await gate.waitForRead(1)
+        provider?.stop()
+        provider = nil
+        XCTAssertNil(owner, "a blocked holiday read must not keep the provider alive")
+
+        await gate.finishNext(with: [record("国庆节", from: 1, to: 2)])
+        XCTAssertEqual(publications, 0)
+        XCTAssertEqual(gate.readCount, 1)
+    }
+
+    func testReturningToInFlightMonthReusesItsRead() async {
+        let gate = GatedHolidayTransport()
+        let provider = HolidayProvider(calendar: calendar(), authorizationCheck: { true }, transportFactory: { gate })
+        provider.start()
+        defer { provider.stop() }
+        provider.setPanelVisible(true)
+        let october = DateInterval(start: date(1), duration: 31 * 86_400)
+        provider.ensureEvents(range: october)
+        await gate.waitForRead(1)
+        provider.ensureEvents(range: DateInterval(start: october.end, duration: 30 * 86_400))
+        provider.ensureEvents(range: october)
+        provider.ensureEvents(range: october)
+        await gate.finishNext(with: [record("国庆节", from: 1, to: 2)])
+        XCTAssertEqual(gate.readCount, 1)
+        XCTAssertEqual(provider.systemFestivals(on: date(1)).first?.title, "国庆节")
+    }
+
+    func testInvalidatedReadCannotPublishOrConsumeANewRequestForTheSameMonth() async {
+        let gate = GatedHolidayTransport()
+        let provider = HolidayProvider(calendar: calendar(), authorizationCheck: { true }, transportFactory: { gate })
+        provider.start()
+        defer { provider.stop() }
+        provider.setPanelVisible(true)
+        let october = DateInterval(start: date(1), duration: 31 * 86_400)
+        provider.ensureEvents(range: october)
+        await gate.waitForRead(1)
+        provider.invalidateEvents()
+        provider.ensureEvents(range: october)
+        await gate.finishNext(with: [record("旧记录", from: 1, to: 2)])
+        await gate.waitForRead(2)
+        XCTAssertTrue(provider.systemFestivals(on: date(1)).isEmpty)
+        await gate.finishNext(with: [record("国庆节", from: 1, to: 2)])
+        XCTAssertEqual(provider.systemFestivals(on: date(1)).first?.title, "国庆节")
+    }
 }
 
 @MainActor
@@ -257,6 +361,7 @@ private final class GatedHolidayTransport: HolidayEventTransport {
     let observesStoreChanges = false
     private(set) var readCount = 0
     private var continuations: [CheckedContinuation<[HolidayEventRecord]?, Never>] = []
+    private var delivery: CheckedContinuation<Void, Never>?
 
     func holidayCalendars() -> [HolidayCalendarDescriptor] {
         [HolidayCalendarDescriptor(id: "fixture-calendar", title: "中国节假日",
@@ -265,9 +370,28 @@ private final class GatedHolidayTransport: HolidayEventTransport {
 
     func events(calendarID: String, range: DateInterval) async -> [HolidayEventRecord]? {
         readCount += 1
+        defer {
+            delivery?.resume()
+            delivery = nil
+        }
         return await withCheckedContinuation { continuation in
             continuations.append(continuation)
         }
+    }
+
+    func waitForRead(_ expected: Int, line: UInt = #line) async {
+        for _ in 0..<50 where readCount < expected { await Task.yield() }
+        XCTAssertEqual(readCount, expected, line: line)
+    }
+
+    func finishNext(with records: [HolidayEventRecord], line: UInt = #line) async {
+        guard !continuations.isEmpty else { return XCTFail("No read awaiting a reply", line: line) }
+        await withCheckedContinuation { continuation in
+            delivery = continuation
+            resumeNext(with: records)
+        }
+        // Let the provider dispatch any queued range before checking readCount.
+        await Task.yield()
     }
 
     func resumeNext(with records: [HolidayEventRecord]?) {

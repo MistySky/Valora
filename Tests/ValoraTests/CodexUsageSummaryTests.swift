@@ -317,6 +317,37 @@ final class CodexUsageSummaryTests: XCTestCase {
         provider.stop()
     }
 
+    func testStoppedQuotaProviderReleasesBeforeReadReturns() async {
+        let reader = Reader()
+        let scheduler = ManualScheduler()
+        var provider: CodexUsageProvider? = CodexUsageProvider(
+            readLimits: { try await reader.read() }, scheduler: scheduler)
+        weak let released = provider
+        provider?.start()
+        await waitFor { reader.pending != nil }
+        provider?.stop()
+        provider = nil
+        XCTAssertNil(released)
+        reader.finish(.success(reading(week: 49)))
+        await Task.yield()
+        XCTAssertTrue(scheduler.tokens.isEmpty)
+    }
+
+    func testReleasingQuotaProviderCancelsRefreshWithoutWaitingForTimer() async {
+        let reader = Reader()
+        let scheduler = ManualScheduler()
+        var provider: CodexUsageProvider? = CodexUsageProvider(
+            readLimits: { try await reader.read() }, scheduler: scheduler)
+        weak let released = provider
+        provider?.start()
+        await waitFor { reader.pending != nil }
+        reader.finish(.success(reading(week: 49)))
+        await waitFor { scheduler.tokens.count == 1 }
+        provider = nil
+        XCTAssertNil(released)
+        XCTAssertEqual(scheduler.tokens.first?.cancelled, true)
+    }
+
     func testStopCancelsTheScheduledRefreshAndIgnoresTheOldCallback() async {
         let scheduler = ManualScheduler()
         let counter = Counter()

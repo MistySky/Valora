@@ -28,7 +28,7 @@ enum MenuBarMemoryAudit {
         let readerCacheEvictions: Int
         let monitorItemIdentity: String?
         let calendarItemIdentity: String?
-        let popoverIdentity: String?
+        let popoverIdentity: String
     }
 
     @MainActor static func run(output: String) {

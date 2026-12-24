@@ -29,7 +29,7 @@ public enum QQMusicQRC {
             plain.append(contentsOf: decrypted)
             offset += 8
         }
-        guard let inflated = inflate(plain), let text = String(data: inflated, encoding: .utf8) else {
+        guard let inflated = inflateLyrics(plain), let text = String(data: inflated, encoding: .utf8) else {
             return nil
         }
         return text
@@ -85,15 +85,42 @@ public enum QQMusicQRC {
         return lines
     }
 
-    private static func inflate(_ data: Data) -> Data? {
-        var destination = [UInt8](repeating: 0, count: 8 * 1024 * 1024)
-        var destinationLength = uLongf(destination.count)
-        let status = data.withUnsafeBytes { raw -> Int32 in
-            guard let source = raw.bindMemory(to: Bytef.self).baseAddress else { return Z_DATA_ERROR }
-            return uncompress(&destination, &destinationLength, source, uLong(data.count))
+    /// Grow with the decoded lyrics while retaining the original 8 MiB ceiling.
+    static func inflateLyrics(_ data: Data, limit: Int = 8 * 1024 * 1024) -> Data? {
+        guard limit >= 0, !data.isEmpty, let count = uInt(exactly: data.count) else { return nil }
+        return data.withUnsafeBytes { input in
+            guard let source = input.bindMemory(to: Bytef.self).baseAddress else { return nil }
+            var stream = z_stream()
+            stream.next_in = UnsafeMutablePointer(mutating: source)
+            stream.avail_in = count
+            // zlib keeps the stream's address between calls.
+            return withUnsafeMutablePointer(to: &stream) { state in
+                guard inflateInit_(state, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+                    return nil
+                }
+                defer { inflateEnd(state) }
+                var result = Data()
+                return withUnsafeTemporaryAllocation(of: Bytef.self, capacity: 16 * 1024) { buffer in
+                    guard let destination = buffer.baseAddress else { return nil }
+                    while true {
+                        // Leave one byte to distinguish an exact fit awaiting its
+                        // checksum from an over-limit stream, even at a chunk edge.
+                        let capacity = min(buffer.count - 1, limit - result.count) + 1
+                        state.pointee.next_out = destination
+                        state.pointee.avail_out = uInt(capacity)
+                        let previousInput = state.pointee.avail_in
+                        let status = inflate(state, Z_NO_FLUSH)
+                        guard status == Z_OK || status == Z_STREAM_END else { return nil }
+                        let written = capacity - Int(state.pointee.avail_out)
+                        guard written <= limit - result.count else { return nil }
+                        result.append(destination, count: written)
+                        // DES may have padded the final block after the zlib trailer.
+                        if status == Z_STREAM_END { return result }
+                        guard written > 0 || state.pointee.avail_in < previousInput else { return nil }
+                    }
+                }
+            }
         }
-        guard status == Z_OK, destinationLength <= uLong(destination.count) else { return nil }
-        return Data(destination.prefix(Int(destinationLength)))
     }
 }
 

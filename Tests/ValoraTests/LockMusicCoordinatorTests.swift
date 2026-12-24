@@ -44,9 +44,18 @@ final class LockMusicCoordinatorTests: XCTestCase {
         }
     }
 
+    private actor LyricsProbe: LyricsProviding {
+        private(set) var titles: [String] = []
+        func lyrics(for request: LyricsRequest) async throws -> LyricsFetchResult {
+            titles.append(request.title)
+            return .noLyrics
+        }
+    }
+
     final class FakeSpace: LockPresentationSpace {
         var attachResult = true
         var deniedWindows = Set<Int>()
+        var denyOnce = Set<Int>()
         var migrateResult = true
         /// nil keeps the legacy add-only meaning used by the older regressions.
         var exclusiveResult: [String: Any]?
@@ -55,6 +64,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         var attached: [Int] = []
         var detached: [Int] = []
         func attachWindowNumber(_ number: Int) -> Bool {
+            if denyOnce.remove(number) != nil { return false }
             let accepted = attachResult && !deniedWindows.contains(number)
             if accepted { attached.append(number) }
             return accepted
@@ -173,8 +183,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
     private var now: TimeInterval = 0
     private var sessionLocked = false
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         suite = "com.wangqing.valora.lock.isolated.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -205,9 +215,9 @@ final class LockMusicCoordinatorTests: XCTestCase {
         notchUpdates = CurrentValueSubject<Int?, Never>(11)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func makeCoordinator(useProductionCollapse: Bool = false,
@@ -246,12 +256,67 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let writes = factory.windows.map(\.originWrites)
         var geometryPublications = 0
         let token = model.$lockNotchGeometry.dropFirst().sink { _ in geometryPublications += 1 }
+        var ownershipChanges = 0
+        let ownership = Publishers.Merge(model.$lockOverlayReady.dropFirst(), model.$lockNotchMounted.dropFirst())
+            .sink { _ in ownershipChanges += 1 }
         coordinator.refresh()
         coordinator.refresh()
+        XCTAssertEqual(ownershipChanges, 0)
         XCTAssertEqual(geometryPublications, 0)
         XCTAssertEqual(factory.windows.map(\.originWrites), writes)
         XCTAssertFalse(coordinator.visible)
         token.cancel()
+        ownership.cancel()
+    }
+
+    func testStableOverlaySkipsRedundantMovementAndCorrectsDrift() async throws {
+        sessionLocked = true
+        let display = DisplayDescriptor(id: "main", name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        let coordinator = makeCoordinator(displays: { [display] })
+        coordinator.setEnabled(true)
+        defer { coordinator.stop() }
+        await drain()
+        let overlay = try XCTUnwrap(factory.windows.first { $0.size.width == 624 })
+        let origin = overlay.frame.origin
+        let writes = overlay.originWrites
+        var mountChanges = 0
+        let mount = model.$lockNotchMounted.dropFirst().sink { _ in mountChanges += 1 }
+        defer { mount.cancel() }
+        coordinator.refresh()
+        coordinator.refresh()
+        XCTAssertEqual(overlay.originWrites, writes)
+        XCTAssertEqual(mountChanges, 0)
+        overlay.frame.origin.x += 12
+        coordinator.refresh()
+        XCTAssertEqual(overlay.frame.origin, origin)
+        XCTAssertEqual(overlay.originWrites, writes + 1)
+        XCTAssertTrue(model.lockOverlayReady)
+        XCTAssertTrue(overlay.isVisible)
+    }
+
+    func testSingleMetadataBurstRefreshesLockPlacementOnceOnDesktop() async {
+        let display = DisplayDescriptor(id: "main", name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        var reads = 0
+        let coordinator = makeCoordinator(displays: { reads += 1; return [display] })
+        coordinator.setEnabled(true)
+        defer { coordinator.stop() }
+        XCTAssertEqual(reads, 1, "initial placement must still be synchronous")
+        await drain()
+        reads = 0
+        model.title = "Next"
+        model.artist = "Artist"
+        model.album = "Album"
+        model.mediaBundleIdentifier = "test.player"
+        await drain()
+        XCTAssertEqual(reads, 1)
+        model.playing = false
+        await drain()
+        XCTAssertEqual(reads, 2, "a later update must run without a waiting interval")
+        notchUpdates.send(notch.windowNumber)
+        await drain()
+        XCTAssertEqual(reads, 3, "the same window number can carry new screen geometry")
     }
 
     func testPlacementCorrectsLiveFrameDriftAndRespondsToDisplayChange() async {
@@ -301,13 +366,13 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let external = DisplayDescriptor(id: "external", name: "External",
             frame: CGRect(x: -1920, y: 300, width: 1920, height: 1080), safeAreaTop: 0,
             auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 25)
-        var screens = [external, builtIn] // External is main, built-in is preferred.
+        let screens = CurrentValueSubject<[DisplayDescriptor], Never>([external, builtIn]) // External is main, built-in is preferred.
         settings.forceSimulatedNotch = true
         var preferences = defaults.dictionary(forKey: "referenceSettingsUI") ?? [:]
         preferences["showOnDisplay"] = SettingsDisplayCatalog.key(for: builtIn)
         defaults.set(preferences, forKey: "referenceSettingsUI")
         settings.reloadPreferences()
-        let coordinator = makeCoordinator(displays: { screens })
+        let coordinator = makeCoordinator(displays: { screens.value })
         coordinator.setEnabled(true)
         coordinator.setLocked(true)
         completeLockStages()
@@ -320,7 +385,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.informationPanel.frame.midX, builtIn.frame.midX)
         XCTAssertTrue(model.lockNotchGeometry?.hasPhysicalNotch == true)
 
-        screens = [external] // Built-in disappears on lid close.
+        screens.value = [external] // Built-in disappears on lid close.
         events.onScreensChanged?()
         XCTAssertEqual(factory.windows.count, 3, "display changes must reuse one overlay")
         XCTAssertEqual(overlay.frame.maxY, external.frame.maxY)
@@ -348,8 +413,8 @@ final class LockMusicCoordinatorTests: XCTestCase {
             safeAreaTop: 32, auxiliaryLeftWidth: 771, auxiliaryRightWidth: 771, menuBarHeight: 32, isBuiltIn: true)
         let external = DisplayDescriptor(id: "external", name: "External", frame: CGRect(x: -1920, y: 300, width: 1920, height: 1080),
             safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 25)
-        var screens = [internalScreen, external]
-        let coordinator = makeCoordinator(displays: { screens })
+        let screens = CurrentValueSubject<[DisplayDescriptor], Never>([internalScreen, external])
+        let coordinator = makeCoordinator(displays: { screens.value })
         coordinator.setEnabled(true)
         defer { coordinator.stop() }
         coordinator.setLocked(true)
@@ -370,13 +435,13 @@ final class LockMusicCoordinatorTests: XCTestCase {
         await drain()
         assertTarget(external)
         XCTAssertEqual(settings.selectedDisplay, chosen)
-        screens = [internalScreen]
-        draft.reconcileDisplaySelection(in: screens)
+        screens.value = [internalScreen]
+        draft.reconcileDisplaySelection(in: screens.value)
         events.onScreensChanged?()
         assertTarget(internalScreen)
         XCTAssertEqual(RevivalSettings(defaults: defaults).lockPreferences.display, chosen)
-        screens = [external, internalScreen]
-        draft.reconcileDisplaySelection(in: screens)
+        screens.value = [external, internalScreen]
+        draft.reconcileDisplaySelection(in: screens.value)
         events.onScreensChanged?()
         assertTarget(external)
     }
@@ -390,10 +455,10 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let a = display("internal", x: 0, internalScreen: true)
         let b = display("left", x: -1440)
         let c = display("right", x: 1440)
-        var screens = [a, b]
+        let screens = CurrentValueSubject<[DisplayDescriptor], Never>([a, b])
         let draft = SettingsDraft(defaults: defaults)
         draft.binding(LockMusicPreferences.displayKey, "").wrappedValue = "All displays"
-        let coordinator = makeCoordinator(displays: { screens })
+        let coordinator = makeCoordinator(displays: { screens.value })
         coordinator.setEnabled(true)
         defer { coordinator.stop() }
         XCTAssertEqual(factory.windows.count, 2, "unlocked desktop keeps the existing primary pair only")
@@ -413,7 +478,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         let removedOverlay = try XCTUnwrap(visible(624).first { $0.frame.midX == b.frame.midX })
         fireDelay(0.032)
         XCTAssertTrue(coordinator.appeared)
-        screens = [a, c]
+        screens.value = [a, c]
         events.onScreensChanged?()
         XCTAssertEqual(visibleCenters(385), [a.frame.midX, c.frame.midX])
         XCTAssertEqual(visibleCenters(624), [a.frame.midX, c.frame.midX])
@@ -422,10 +487,10 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertNil(removedCard.rootView)
         XCTAssertTrue(space.detached.contains(removedOverlay.windowNumber))
         XCTAssertTrue(coordinator.appeared)
-        screens = [a, b, c]
+        screens.value = [a, b, c]
         events.onScreensChanged?()
-        XCTAssertEqual(visibleCenters(385), Set(screens.map { $0.frame.midX }))
-        XCTAssertEqual(visibleCenters(624), Set(screens.map { $0.frame.midX }))
+        XCTAssertEqual(visibleCenters(385), Set(screens.value.map { $0.frame.midX }))
+        XCTAssertEqual(visibleCenters(624), Set(screens.value.map { $0.frame.midX }))
         coordinator.setLocked(false)
         XCTAssertTrue(visible(385).isEmpty)
         XCTAssertEqual(visible(624).count, 3, "retain the badges through the existing unlock animation")
@@ -456,6 +521,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.appeared, "a working second screen can drive the shared card entrance")
         let second = try XCTUnwrap(factory.windows.first { $0.size.width == 385 && $0.frame.midX == builtIn.frame.midX })
         XCTAssertTrue(second.isVisible)
+        XCTAssertTrue(model.lockMusicCardVisible, "the visible secondary card still needs playback updates")
         space.deniedWindows.removeAll()
         coordinator.refresh()
         XCTAssertTrue(primary.isVisible)
@@ -721,7 +787,6 @@ final class LockMusicCoordinatorTests: XCTestCase {
         coordinator.setEnabled(true)
         let oldLock = events.onLocked
         let oldSleep = events.onSleep
-        let oldUnlock = oldLock
         coordinator.setEnabled(false)
         coordinator.setEnabled(true)
         await drain()
@@ -867,6 +932,7 @@ final class LockMusicCoordinatorTests: XCTestCase {
         model.settings.nowPlayingEnabled = false
         await drain()
         XCTAssertFalse(coordinator.visible)
+        XCTAssertFalse(model.lockMusicCardVisible, "fetching stops at the beginning of the exit")
         XCTAssertTrue(coordinator.lyricsActive,
                       "the row stays alive through the card exit animation")
         fireDelay(0.85)
@@ -935,6 +1001,28 @@ final class LockMusicCoordinatorTests: XCTestCase {
         await drain()
         XCTAssertTrue(coordinator.visible, "restoring global music reopens the lock card")
         coordinator.stop()
+    }
+
+    func testLockedMetadataBurstRetainsRecoveryAfterTransientAttachmentFailure() async {
+        sessionLocked = true
+        settings.nowPlayingEnabled = false
+        let display = DisplayDescriptor(id: "main", name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        let coordinator = makeCoordinator(displays: { [display] })
+        coordinator.setEnabled(true)
+        defer { coordinator.stop() }
+        await drain()
+        XCTAssertFalse(coordinator.panel.isVisible)
+        space.denyOnce.insert(coordinator.panel.windowNumber)
+        settings.nowPlayingEnabled = true
+        model.title = "Replacement"
+        await drain()
+        XCTAssertTrue(space.denyOnce.isEmpty)
+        XCTAssertTrue(coordinator.panel.isVisible, "the next notification must retry the hidden card")
+        XCTAssertTrue(model.lockMusicCardVisible)
+        fireDelay(0.032)
+        XCTAssertTrue(coordinator.appeared)
+        XCTAssertTrue(coordinator.lyricsActive)
     }
 
     func testRealLockUsesOverlayInsteadOfPrimaryNotchWindow() async {
@@ -1047,7 +1135,82 @@ final class LockMusicCoordinatorTests: XCTestCase {
         await drain()
         XCTAssertFalse(model.lockNotchMounted)
         XCTAssertFalse(coordinator.panel.isVisible)
+        XCTAssertFalse(model.lockMusicCardVisible)
         coordinator.stop()
+    }
+
+    func testMusicAttachmentFailureDefersLyricsUntilTheCardIsOrdered() async {
+        sessionLocked = true
+        space.attachResult = false
+        model.notchSurfaceOnScreen = false
+        let display = DisplayDescriptor(id: "main", name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        let coordinator = makeCoordinator(displays: { [display] })
+        var demand: [Bool] = []
+        let changes = model.$lockMusicCardVisible.dropFirst().sink { demand.append($0) }
+        defer { changes.cancel(); coordinator.stop() }
+        coordinator.setEnabled(true)
+        fireDelay(0.032)
+        XCTAssertFalse(coordinator.panel.isVisible)
+        XCTAssertFalse(coordinator.appeared)
+        XCTAssertTrue(demand.isEmpty)
+
+        let provider = LyricsProbe()
+        let lyrics = LyricsController(model: model, provider: provider)
+        lyrics.start()
+        defer { lyrics.cancel() }
+        XCTAssertFalse(lyrics.verificationTaskIsActive)
+        model.title = "Replacement"
+        lyrics.mediaMetadataChanged()
+        coordinator.refresh()
+        XCTAssertEqual(model.lyrics.status, .idle)
+        XCTAssertFalse(lyrics.verificationTaskIsActive)
+        let hiddenTitles = await provider.titles
+        XCTAssertTrue(hiddenTitles.isEmpty)
+
+        let completed = XCTestExpectation(description: "Recovered card requested the current track")
+        let result = model.$lyrics.first { $0.status == .noLyrics }.sink { _ in completed.fulfill() }
+        defer { result.cancel() }
+        space.attachResult = true
+        coordinator.refresh()
+        XCTAssertTrue(coordinator.panel.isVisible)
+        XCTAssertFalse(coordinator.appeared)
+        fireDelay(0.032)
+        XCTAssertTrue(coordinator.appeared)
+        let wait = await XCTWaiter.fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(wait, .completed)
+        let titles = await provider.titles
+        XCTAssertEqual(titles, ["Replacement"])
+        XCTAssertEqual(demand, [true])
+    }
+
+    func testCardDemandFollowsLastDisplayWithoutReplayingEntrance() {
+        sessionLocked = true
+        let display = DisplayDescriptor(id: "main", name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            safeAreaTop: 0, auxiliaryLeftWidth: nil, auxiliaryRightWidth: nil, menuBarHeight: 24)
+        let screens = CurrentValueSubject<[DisplayDescriptor], Never>([display])
+        let coordinator = makeCoordinator(displays: { screens.value })
+        coordinator.setEnabled(true)
+        defer { coordinator.stop() }
+        fireDelay(0.032)
+        XCTAssertTrue(model.lockMusicCardVisible)
+        XCTAssertTrue(coordinator.lyricsActive)
+
+        screens.value = []
+        events.onScreensChanged?()
+        XCTAssertFalse(coordinator.panel.isVisible)
+        XCTAssertFalse(model.lockMusicCardVisible)
+        XCTAssertFalse(coordinator.lyricsActive)
+
+        screens.value = [display]
+        events.onScreensChanged?()
+        XCTAssertTrue(coordinator.panel.isVisible)
+        XCTAssertTrue(model.lockMusicCardVisible)
+        XCTAssertTrue(coordinator.lyricsActive)
+        XCTAssertTrue(coordinator.appeared)
+        XCTAssertEqual(scheduler.tasks.filter { $0.delay == 0.032 }.count, 1)
+        events.deliverLocked(false)
+        XCTAssertFalse(model.lockMusicCardVisible)
     }
 
     func testOverlayFailureKeepsPrimaryFallbackVisible() async {

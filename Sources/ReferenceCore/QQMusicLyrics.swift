@@ -381,22 +381,30 @@ public enum QQMusicQRCEvaluation: Sendable, Equatable {
 
 public enum QQMusicQRCEvaluator {
     public static func evaluate(status: Int, data: Data) -> QQMusicQRCEvaluation {
-        guard (200..<300).contains(status) else { return .failure(.httpStatus(status)) }
+        do {
+            guard let content = try contentHex(status: status, data: data) else {
+                return .noContent(result: "-1")
+            }
+            let digits = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+            return .content(characterCount: content.count, looksLikeHex: content.unicodeScalars.allSatisfy(digits.contains))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Only an explicit no-content reply confirms that word timing is absent.
+    public static func contentHex(status: Int, data: Data) throws(QQMusicResponseFailure) -> String? {
+        guard (200..<300).contains(status) else { throw .httpStatus(status) }
         guard let body = String(data: data, encoding: .utf8) else {
-            return .failure(.invalidPayload)
+            throw .invalidPayload
         }
         guard let result = tagValue("result", in: body) else {
-            return .failure(.missingStructure)
+            throw .missingStructure
         }
-        if result == "-1" { return .noContent(result: result) }
-        guard result == "0" else { return .failure(.businessCode(result)) }
-        guard let content = contentCDATA(in: body) else {
-            return .failure(.missingStructure)
-        }
-        let hex = content.unicodeScalars.allSatisfy {
-            CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0)
-        }
-        return .content(characterCount: content.count, looksLikeHex: hex)
+        if result == "-1" { return nil }
+        guard result == "0" else { throw .businessCode(result) }
+        guard let content = QQMusicQRC.contentHex(from: body) else { throw .missingStructure }
+        return content
     }
 
     private static func tagValue(_ tag: String, in body: String) -> String? {
@@ -405,16 +413,6 @@ public enum QQMusicQRCEvaluator {
             return nil
         }
         return String(body[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func contentCDATA(in body: String) -> String? {
-        guard let marker = body.range(of: "<content"),
-              let open = body.range(of: ">", range: marker.upperBound..<body.endIndex),
-              let start = body.range(of: "<![CDATA[", range: open.upperBound..<body.endIndex),
-              let end = body.range(of: "]]></content>", range: start.upperBound..<body.endIndex) else {
-            return nil
-        }
-        return String(body[start.upperBound..<end.lowerBound])
     }
 }
 
@@ -582,6 +580,8 @@ public struct QRCLine: Sendable, Equatable {
 /// Live encrypted QRC payloads are decrypted by `QQMusicQRC` before reaching
 /// this parser; malformed or invented timing is still rejected.
 public enum QRCParser {
+    private static let wordTiming = try? NSRegularExpression(pattern: "\\((\\d+),(\\d+)\\)")
+
     public static func parse(_ raw: String) -> [QRCLine] {
         var result: [QRCLine] = []
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n")
@@ -597,9 +597,8 @@ public enum QRCParser {
             let body = String(line[line.index(after: close)...])
             var words: [QRCWord] = []
             var cursor = body.startIndex
-            let pattern = try? NSRegularExpression(pattern: "\\((\\d+),(\\d+)\\)")
             let range = NSRange(body.startIndex..<body.endIndex, in: body)
-            let matches = pattern?.matches(in: body, range: range) ?? []
+            let matches = wordTiming?.matches(in: body, range: range) ?? []
             for match in matches {
                 guard match.numberOfRanges == 3,
                       let textRange = Range(match.range(at: 0), in: body),

@@ -17,6 +17,48 @@ private struct IndependentNoncooperativeLyrics: LyricsProviding {
 
 @MainActor
 final class IndependentLyricsDeadlineTests: XCTestCase {
+    @MainActor private final class HeldLyrics: LyricsProviding {
+        let entered = XCTestExpectation(description: "Provider is waiting")
+        private var pending: CheckedContinuation<LyricsFetchResult, Never>?
+
+        func lyrics(for request: LyricsRequest) async throws -> LyricsFetchResult {
+            await withCheckedContinuation {
+                pending = $0
+                entered.fulfill()
+            }
+        }
+
+        func finish() {
+            pending?.resume(returning: .timed(LyricTimeline(lines: [LyricLine(start: 0, text: "late")])))
+            pending = nil
+        }
+    }
+
+    func testCancelledLyricsControllerReleasesBeforeProviderReturns() async {
+        let suite = "valora.lyrics.release.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["showLyrics": true], forKey: "referenceSettingsUI")
+        let model = AppModel(settings: RevivalSettings(defaults: defaults))
+        model.title = "Track"
+        model.artist = "Artist"
+        model.duration = 200
+        model.playing = true
+        let provider = HeldLyrics()
+        var controller: LyricsController? = LyricsController(model: model, provider: provider)
+        weak let released = controller
+        controller?.start()
+        let result = await XCTWaiter.fulfillment(of: [provider.entered], timeout: 2)
+        XCTAssertEqual(result, .completed)
+        controller?.cancel()
+        controller = nil
+        await Task.yield()
+        XCTAssertNil(released, "a cancelled provider must not keep the controller alive")
+        provider.finish()
+        await Task.yield()
+        XCTAssertEqual(model.lyrics, LyricsDisplayState())
+    }
+
     func testImmediateCancellationDoesNotRetainController() async {
         let suite = "com.wangqing.valora.independent-immediate-cancel.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -28,7 +70,7 @@ final class IndependentLyricsDeadlineTests: XCTestCase {
         model.duration = 200; model.elapsed = 1; model.playing = true
         var controller: LyricsController? = LyricsController(
             model: model, provider: IndependentNoncooperativeLyrics(), budget: 0.05)
-        weak var releasedController = controller
+        weak let releasedController = controller
         controller?.start()
         controller?.cancel()
         // Keep the owner alive while its already-cancelled task enters the

@@ -80,8 +80,15 @@ public struct LyricsDisplayState: Sendable, Equatable {
 
 public struct LyricTimeline: Sendable, Equatable, Codable {
     public let lines: [LyricLine]
+    private let hasOrderedStarts: Bool
+    private enum CodingKeys: CodingKey { case lines }
 
     public init(lines: [LyricLine]) {
+        if Self.orderedStarts(in: lines) {
+            self.lines = lines
+            hasOrderedStarts = true
+            return
+        }
         // LRC files may contain multiple timestamps out of source order. Sort by
         // time with the original index as a stable tie breaker; never average
         // text into invented word timing.
@@ -91,29 +98,53 @@ public struct LyricTimeline: Sendable, Equatable, Codable {
                 return $0.element.start < $1.element.start
             }
             .map(\.element)
+        hasOrderedStarts = Self.orderedStarts(in: self.lines)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        // Keep the original cache format and order. Older entries were decoded
+        // without sorting, so malformed timestamps must retain prefix semantics.
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        lines = try values.decode([LyricLine].self, forKey: .lines)
+        hasOrderedStarts = Self.orderedStarts(in: lines)
+    }
+
+    private static func orderedStarts(in lines: [LyricLine]) -> Bool {
+        var previous = -TimeInterval.infinity
+        for line in lines {
+            guard line.start.isFinite, line.start >= previous else { return false }
+            previous = line.start
+        }
+        return true
     }
 
     /// Returns the last line at or before the supplied playback time. A line
     /// with empty text is a real interstitial marker and intentionally clears
     /// the previous line instead of being skipped.
     public func line(at time: TimeInterval) -> LyricLine? {
-        guard time.isFinite, !lines.isEmpty else { return nil }
-        var current: LyricLine?
-        for line in lines {
-            guard line.start <= time else { break }
-            current = line
-        }
-        return current
+        guard let index = index(at: time) else { return nil }
+        return lines[index]
     }
 
     public func index(at time: TimeInterval) -> Int? {
+        index(at: time) { lines[$0].start }
+    }
+
+    /// Find the first start after the sample. The preceding line wins ties,
+    /// even when the playback clock seeks backwards or crosses an empty line.
+    func index(at time: TimeInterval, startAt: (Int) -> TimeInterval) -> Int? {
         guard time.isFinite else { return nil }
-        var index: Int?
-        for (offset, line) in lines.enumerated() {
-            guard line.start <= time else { break }
-            index = offset
+        var low = 0
+        var high = lines.count
+        if hasOrderedStarts {
+            while low < high {
+                let mid = low + (high - low) / 2
+                if startAt(mid) <= time { low = mid + 1 } else { high = mid }
+            }
+        } else {
+            while low < high, startAt(low) <= time { low += 1 }
         }
-        return index
+        return low == 0 ? nil : low - 1
     }
 
     /// Progress within a line's real QRC words. Returns nil for plain LRC or

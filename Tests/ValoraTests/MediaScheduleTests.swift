@@ -57,6 +57,53 @@ final class MediaScheduleTests: XCTestCase {
         }
     }
 
+    func testReleasingMediaOwnerCancelsTickAndDetachesActiveSource() throws {
+        let suite = "valora.media-release.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "enableNowPlaying")
+        let scheduler = FakeScheduler()
+        let source = FakeSystem()
+        weak var retired: MediaController?
+        do {
+            let model = AppModel(settings: RevivalSettings(defaults: defaults))
+            model.media = MediaController(model, system: source, tickScheduler: scheduler)
+            retired = model.media
+            model.media.start()
+            XCTAssertEqual(scheduler.liveCount, 1)
+            XCTAssertEqual(source.starts, 1)
+            XCTAssertEqual(source.stops, 0)
+            withExtendedLifetime(model) {}
+        }
+        XCTAssertNil(retired)
+        XCTAssertEqual(scheduler.liveCount, 0)
+        XCTAssertEqual(source.stops, 1)
+        XCTAssertNil(source.onSnapshot)
+        XCTAssertNil(source.onError)
+    }
+
+    func testReleasingStoppedMediaControllerPreservesNextSourceOwner() throws {
+        let suite = "valora.media-handoff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "enableNowPlaying")
+        let model = AppModel(settings: RevivalSettings(defaults: defaults))
+        let source = FakeSystem()
+        let scheduler = FakeScheduler()
+        var old: MediaController? = MediaController(model, system: source, tickScheduler: scheduler)
+        old?.start()
+        old?.stop()
+        let current = MediaController(model, system: source, tickScheduler: scheduler)
+        current.start()
+        defer { withExtendedLifetime(model) { current.stop() } }
+        old = nil
+        XCTAssertEqual(source.stops, 1)
+        XCTAssertEqual(scheduler.liveCount, 1)
+        XCTAssertNotNil(source.onError)
+        source.onSnapshot?(SystemMediaSnapshot(["bundleIdentifier": "test.player", "title": "Current"]))
+        XCTAssertEqual(model.title, "Current")
+    }
+
     func testOutputSamplingAndPendingVolumeWriteFollowTheMusicSwitch() async throws {
         let suite = "valora.music-output-sampling.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

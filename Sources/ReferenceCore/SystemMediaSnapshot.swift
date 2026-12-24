@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Normalized full snapshot from the bundled adapter's --micros stream.
@@ -11,7 +12,10 @@ public struct SystemMediaSnapshot: Sendable {
     public let elapsed: Double
     public let rate: Double
     public let timestamp: Double?
-    public let artwork: Data?
+    public private(set) var artwork: Data?
+    // The adapter parses the payload on its reader queue. Compare encoded bytes
+    // here independently of the rendered pixel identity used by the cover flip.
+    private let artworkDigest: SHA256.Digest?
     public let prohibitsSkip: Bool
     public let contentItemIdentifier: String
     public let identity: String
@@ -37,12 +41,26 @@ public struct SystemMediaSnapshot: Sendable {
         rate = playing && rawRate.isFinite ? max(0, rawRate) : 0
         let rawTimestamp = (payload["timestampEpochMicros"] as? NSNumber)?.doubleValue
         timestamp = rawTimestamp.flatMap { $0.isFinite ? $0 / 1_000_000 : nil }
-        artwork = (payload["artworkData"] as? String).flatMap { $0.count <= 12_000_000 ? Data(base64Encoded: $0) : nil }
+        artwork = (payload["artworkData"] as? String).flatMap {
+            $0.utf8.count <= 12_000_000 ? Data(base64Encoded: $0) : nil
+        }
+        artworkDigest = artwork.map { SHA256.hash(data: $0) }
         prohibitsSkip = payload["prohibitsSkip"] as? Bool ?? false
         contentItemIdentifier = payload["contentItemIdentifier"] as? String ?? ""
         // Some clients reuse IDs; text changes must also invalidate cover/seek state.
         identity = [bundle, contentItemIdentifier, title, artist, album].joined(separator: "\u{0}")
     }
+
+    package func withoutArtwork() -> Self {
+        var metadata = self
+        metadata.artwork = nil
+        return metadata
+    }
+
+    package func hasSameArtwork(as other: Self?) -> Bool {
+        artworkDigest == other?.artworkDigest
+    }
+
     public func position(at epoch: Double) -> Double {
         let delta = timestamp.map { max(0, epoch - $0) } ?? 0
         return MediaProgressState.clamp(elapsed + delta * rate, duration: duration)
@@ -76,7 +94,7 @@ public struct SystemMediaTimeline: Sendable {
         let oldHold = correctionHold
         let source = snapshot.position(at: epoch)
         let date = Date(timeIntervalSince1970: epoch)
-        last = snapshot
+        last = snapshot.withoutArtwork()
         // Some players assign a fresh item identifier to each time report
         // during a song. Only lyric timing may span such an identifier change.
         let rotatedLyricItem = purpose == .lyrics && previous.map {

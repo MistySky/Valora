@@ -53,14 +53,28 @@ struct AudioOutputState: Equatable {
 
 @MainActor
 final class AudioOutputController {
+    // Identity distinguishes two gestures that happen to end at the same volume.
+    // The mute intent survives coalescing even after the UI shows the new level.
+    private final class VolumeTarget {
+        let uid: String
+        let volume: Double
+        let suppressionUntil: TimeInterval
+        var needsUnmute: Bool
+
+        init(uid: String, volume: Double, suppressionUntil: TimeInterval, needsUnmute: Bool) {
+            self.uid = uid
+            self.volume = volume
+            self.suppressionUntil = suppressionUntil
+            self.needsUnmute = needsUnmute
+        }
+    }
+
     unowned let model: AppModel
     private var timer: Timer?
     private var musicSubscription: AnyCancellable?
     private var lastAudible: [String: Double] = [:]
-    private var pendingWrite: AudioWriteTask?
-    private var pendingRefresh: AudioWriteTask?
-    private var localTarget: Double?
-    private var suppressionUntil: TimeInterval = 0
+    private var pendingTask: AudioWriteTask?
+    private var localTarget: VolumeTarget?
     private let volumeWriter: (String, Double) -> Bool
     private let muteWriter: (String, Bool) -> Bool
     private let scheduler: AudioWriteScheduling
@@ -94,12 +108,15 @@ final class AudioOutputController {
         musicSubscription = nil
         stopPolling()
     }
+    isolated deinit { stop() }
+
     private func stopPolling() {
         timer?.invalidate(); timer = nil
-        pendingWrite?.cancel(); pendingWrite = nil
-        pendingRefresh?.cancel(); pendingRefresh = nil
+        cancelVolumeChange()
+    }
+    private func cancelVolumeChange() {
         localTarget = nil
-        suppressionUntil = 0
+        pendingTask?.cancel(); pendingTask = nil
     }
     func refresh() {
         guard timer != nil, !model.previewMode else { return }
@@ -108,12 +125,19 @@ final class AudioOutputController {
             modelUID: d["modelUID"] as? String ?? "", kind: d["kind"] as? String ?? "", port: d["port"] as? String ?? "",
             volume: (d["volume"] as? NSNumber)?.doubleValue ?? 0, muted: d["muted"] as? Bool ?? false,
             canMute: d["canMute"] as? Bool ?? false, canSetVolume: d["canSetVolume"] as? Bool ?? false)
-        if ProcessInfo.processInfo.systemUptime < suppressionUntil, let localTarget {
-            state.volume = localTarget
-            if localTarget > 0 { state.muted = false }
+        if let localTarget {
+            if state.uid != localTarget.uid || !state.canSetVolume {
+                cancelVolumeChange()
+            } else if ProcessInfo.processInfo.systemUptime < localTarget.suppressionUntil {
+                state.volume = localTarget.volume
+                if localTarget.volume > 0 { state.muted = false }
+            }
         }
-        if state.volume > 0 { lastAudible[state.uid] = state.volume }
-        if model.output != state { model.output = state; model.audioOutput = state.name }
+        if localTarget == nil, state.volume > 0 { lastAudible[state.uid] = state.volume }
+        if model.output != state {
+            model.output = state
+            if model.audioOutput != state.name { model.audioOutput = state.name }
+        }
     }
     func stepVolume(_ action: VolumeKeyAction, fine: Bool) {
         guard model.output.canSetVolume else { return }
@@ -122,37 +146,44 @@ final class AudioOutputController {
     }
     func setVolume(_ value: Double, expectedUID: String) {
         guard timer != nil else { return }
-        guard value.isFinite, model.output.uid == expectedUID else { refresh(); return }
+        guard value.isFinite, !expectedUID.isEmpty, model.output.uid == expectedUID,
+              model.output.canSetVolume else { refresh(); return }
         let target = min(1, max(0, value))
         let speed = model.settings.volumePreferences.speed
         // 1.7.9 VolumeManager: coalesce writes and keep the local target while
         // the CoreAudio callback still reports the previous value. The selected
         // speed changes the actual write/refresh timing, not just the HUD.
-        localTarget = target
-        suppressionUntil = ProcessInfo.processInfo.systemUptime + speed.callbackSuppression
-        model.output.volume = target
-        if target > 0 { model.output.muted = false }
-        if target > 0 { lastAudible[expectedUID] = target }
-        pendingWrite?.cancel(); pendingWrite = nil
-        pendingRefresh?.cancel(); pendingRefresh = nil
-        let work = scheduler.schedule(after: speed.writeDelay) { [weak self] in
-            guard let self, self.model.output.uid == expectedUID, self.localTarget == target else { return }
-            self.pendingWrite = nil
-            let ok = self.volumeWriter(expectedUID, target)
-            if ok, target > 0, self.model.output.muted { _ = self.muteWriter(expectedUID, false) }
-            self.pendingRefresh = self.scheduler.schedule(after: speed.refreshDelay) { [weak self] in
-                guard let self, self.model.output.uid == expectedUID, self.localTarget == target else { return }
-                self.pendingRefresh = nil
+        let needsUnmute = model.output.muted || (localTarget?.uid == expectedUID && localTarget?.needsUnmute == true)
+        cancelVolumeChange()
+        let change = VolumeTarget(uid: expectedUID, volume: target,
+            suppressionUntil: ProcessInfo.processInfo.systemUptime + speed.callbackSuppression,
+            needsUnmute: needsUnmute)
+        localTarget = change
+        var feedback = model.output
+        feedback.volume = target
+        if target > 0 { feedback.muted = false }
+        if feedback != model.output { model.output = feedback }
+        pendingTask = scheduler.schedule(after: speed.writeDelay) { [weak self] in
+            guard let self, self.localTarget === change, self.model.output.uid == expectedUID else { return }
+            let written = self.volumeWriter(expectedUID, target)
+            if written, target > 0 {
+                self.lastAudible[expectedUID] = target
+                if change.needsUnmute, self.model.output.canMute, self.muteWriter(expectedUID, false) {
+                    change.needsUnmute = false
+                }
+            }
+            self.pendingTask = self.scheduler.schedule(after: speed.refreshDelay) { [weak self] in
+                guard let self, self.localTarget === change else { return }
+                self.pendingTask = nil
                 self.localTarget = nil
-                self.suppressionUntil = 0
                 self.refresh()
             }
         }
-        pendingWrite = work
     }
     func toggleMute() {
         guard timer != nil else { return }
         let output = model.output
+        cancelVolumeChange()
         if output.effectivelyMuted {
             // A zero-volume slider can have its native mute bit unset. Restore
             // the last audible level as well as clearing mute in that case.

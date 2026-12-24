@@ -443,8 +443,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #endif
 
         let lyricsProvider: any LyricsProviding = startupMode == .production
-            ? QQMusicLyricsService() : NoLyricsProvider()
-        model.lyricsController = LyricsController(model: model, provider: lyricsProvider)
+            ? MultiSourceLyrics() : NoLyricsProvider()
+        model.lyricsController = LyricsController(model: model, provider: lyricsProvider,
+                                                  budget: MultiSourceLyrics.budget)
         model.lyricsController?.start()
 
         if startupMode == .production {

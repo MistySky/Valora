@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import zlib
 @testable import ReferenceCore
 
 final class QQMusicQRCTests: XCTestCase {
@@ -21,12 +22,60 @@ final class QQMusicQRCTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(first.start, 0)
         XCTAssertGreaterThan(first.duration, 0)
         XCTAssertFalse(lines.first?.text.isEmpty ?? true)
+
+        let timeline = LyricTimeline(lines: lines)
+        let legacy = try JSONEncoder().encode(["lines": timeline.lines])
+        let cached = try JSONDecoder().decode(LyricTimeline.self, from: legacy)
+        XCTAssertEqual(cached, timeline)
+        let lastStart = try XCTUnwrap(timeline.lines.last?.start)
+        for source in [timeline, cached] {
+            let linearCount = source.lines.prefix { $0.start <= lastStart }.count
+            XCTAssertEqual(linearCount, 63)
+            var comparisons = 0
+            let index = source.index(at: lastStart) { offset in
+                comparisons += 1
+                return source.lines[offset].start
+            }
+            XCTAssertEqual(index, linearCount - 1)
+            XCTAssertLessThanOrEqual(comparisons, 6, "63 lines should require at most six probes")
+            XCTAssertEqual(source.line(at: lastStart), source.lines.last)
+        }
     }
 
     func testMalformedQRCIsRejectedWithoutInventedWords() {
         XCTAssertNil(QQMusicQRC.decrypt(hex: "not-hex"))
         XCTAssertNil(QQMusicQRC.decrypt(hex: "00"))
         XCTAssertNil(QQMusicQRC.parseLyrics(decrypted: "<QrcInfos/>"))
+    }
+
+    private func compressed(_ bytes: [UInt8]) throws -> Data {
+        var length = compressBound(uLong(bytes.count))
+        var output = [UInt8](repeating: 0, count: Int(length))
+        let status = compress(&output, &length, bytes, uLong(bytes.count))
+        guard status == Z_OK else { throw NSError(domain: "zlib", code: Int(status)) }
+        return Data(output.prefix(Int(length)))
+    }
+
+    func testInflateKeepsUTF8AcrossChunksAndIgnoresDESPadding() throws {
+        // The first character after the ASCII prefix crosses the 16 KiB boundary.
+        let text = String(repeating: "x", count: 16 * 1024 - 1) + "歌词🌙"
+        let bytes = Array(text.utf8)
+        var input = try compressed(bytes)
+        input.append(contentsOf: [0, 0, 0])
+        let decoded = try XCTUnwrap(QQMusicQRC.inflateLyrics(input, limit: bytes.count))
+        XCTAssertEqual(String(data: decoded, encoding: .utf8), text)
+        XCTAssertNil(QQMusicQRC.inflateLyrics(input, limit: bytes.count - 1))
+    }
+
+    func testInflateAcceptsExactChunkLimitAndRequiresACompleteChecksum() throws {
+        let bytes = [UInt8](repeating: 65, count: 16 * 1024)
+        var input = try compressed(bytes)
+        XCTAssertEqual(QQMusicQRC.inflateLyrics(input, limit: bytes.count), Data(bytes))
+        XCTAssertNil(QQMusicQRC.inflateLyrics(input.dropLast(), limit: bytes.count))
+        input[input.count - 1] ^= 1
+        XCTAssertNil(QQMusicQRC.inflateLyrics(input))
+        XCTAssertNil(QQMusicQRC.inflateLyrics(Data()))
+        XCTAssertNil(QQMusicQRC.inflateLyrics(Data([0, 1, 2])))
     }
 
     func testReadingWindowClampsAndFollowsAtSixtyFivePercent() {

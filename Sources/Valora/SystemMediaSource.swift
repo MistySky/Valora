@@ -131,7 +131,8 @@ final class SystemMediaSource: @unchecked Sendable {
             process = task
             try task.run()
             reader.async { [weak self] in
-                guard let self else { return }
+                // The pipe can block until deinit terminates the adapter. Only
+                // acquire the owner for each main-thread delivery.
                 _ = Self.readStream(
                     readChunk: { output.fileHandleForReading.availableData },
                     didExceedLimit: { task.terminate() },

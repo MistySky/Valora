@@ -120,6 +120,7 @@ final class LockMusicCoordinator: ObservableObject {
     private var overlayCheckTask: (any LockScheduledTask)?
     private var notchCheckTask: (any LockScheduledTask)?
     private var subscriptions = Set<AnyCancellable>()
+    private var desktopRefreshPending = false
     private var started = false
     private var sessionEpoch: UInt64 = 0
 
@@ -194,7 +195,8 @@ final class LockMusicCoordinator: ObservableObject {
         var indicator = model.lockIndicator
         if locked { indicator.forceLocked() } else { indicator.forceHidden() }
         model.lockIndicator = indicator
-        place()
+        // Preserve early placement of the active lock surfaces on a locked launch.
+        if locked { place() }
         refresh(epoch: epoch)
     }
 
@@ -249,7 +251,20 @@ final class LockMusicCoordinator: ObservableObject {
             model.settings.$lockPreferences.map { _ in () }.eraseToAnyPublisher(),
             model.settings.$musicPreferences.map { _ in () }.eraseToAnyPublisher()
         ).sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refresh(epoch: epoch) }
+            guard let self, self.isCurrent(epoch) else { return }
+            // Only merge on a settled desktop. During startup and lock transitions
+            // each notification can retry a card that failed to attach to its Space.
+            let desktop = self.lastLocked == false && !self.sleeping && !self.model.isSessionLocked
+                && self.model.lockIndicator.phase == .hidden
+            if desktop {
+                guard !self.desktopRefreshPending else { return }
+                self.desktopRefreshPending = true
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(epoch) else { return }
+                if desktop { self.desktopRefreshPending = false }
+                self.refresh(epoch: epoch)
+            }
         }.store(in: &subscriptions)
         notchWindowUpdates.sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh(epoch: epoch) }
@@ -319,7 +334,7 @@ final class LockMusicCoordinator: ObservableObject {
         unlockTask?.cancel(); unlockTask = nil
         let complete: () -> Void = { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
-            var current = self.model.lockIndicator
+            let current = self.model.lockIndicator
             guard current.phase == .locking, current.generation == token else { return }
             // The production collapsed-player completion can be synchronous
             // for compact music. Defer the neutral geometry to the next run
@@ -630,8 +645,8 @@ final class LockMusicCoordinator: ObservableObject {
 
     private func repositionOverlay() {
         guard let overlayWindow, let frame = lockDisplayFrame else { return }
-        overlayWindow.setFrameOrigin(NSPoint(x: frame.midX - 312,
-                                             y: frame.maxY - 320))
+        let origin = NSPoint(x: frame.midX - 312, y: frame.maxY - 320)
+        if overlayWindow.frame.origin != origin { overlayWindow.setFrameOrigin(origin) }
         recordOverlayState(reason: "reposition")
     }
 
@@ -665,7 +680,7 @@ final class LockMusicCoordinator: ObservableObject {
 
     private func releaseOverlay() {
         guard let overlayWindow else {
-            model.lockOverlayReady = false
+            if model.lockOverlayReady { model.lockOverlayReady = false }
             return
         }
         lockSpace?.detachWindowNumber(overlayWindow.windowNumber)
@@ -703,7 +718,8 @@ final class LockMusicCoordinator: ObservableObject {
                 model.lockNotchMounted = false
             }
         } else {
-            model.lockNotchMounted = wanted && mountedNotchNumber != nil
+            let mounted = wanted && mountedNotchNumber != nil
+            if model.lockNotchMounted != mounted { model.lockNotchMounted = mounted }
         }
         recordDiagnosticSpace(reason: "notch-mount", before: before,
                               windowNumber: current ?? mountedNotchNumber ?? 0)
@@ -716,7 +732,7 @@ final class LockMusicCoordinator: ObservableObject {
         let before = diagnosticSpaceSnapshot(windowNumber: mountedBefore)
         if let mounted = mountedNotchNumber { lockSpace?.detachWindowNumber(mounted) }
         mountedNotchNumber = nil
-        model.lockNotchMounted = false
+        if model.lockNotchMounted { model.lockNotchMounted = false }
         recordDiagnosticSpace(reason: "notch-detach", before: before,
                               windowNumber: mountedBefore ?? 0)
     }
@@ -916,10 +932,20 @@ final class LockMusicCoordinator: ObservableObject {
         return targetDisplay?.frame
     }
 
+    /// The desired card can outlive its display or fail to attach to the lock
+    /// Space. Only an ordered card needs lyrics and the visible progress cadence.
+    private func updateCardDemand() {
+        let needed = state.visible && (panel.isVisible || additionalScreens.values.contains { $0.music.isVisible })
+        if model.lockMusicCardVisible != needed { model.lockMusicCardVisible = needed }
+        // A display can disappear and return without a new entrance. During a
+        // normal exit, appeared is already false and the hide task owns the row.
+        if appeared, lyricsActive != needed { lyricsActive = needed }
+    }
+
     private func applyVisibility(epoch: UInt64) {
         guard isCurrent(epoch) else { return }
         let next = state.visible
-        if model.lockMusicCardVisible != next { model.lockMusicCardVisible = next }
+        defer { updateCardDemand() }
         guard next != visible else {
             if next, !panel.isVisible || additionalScreens.values.contains(where: { !$0.music.isVisible }) {
                 present(onlyHidden: true)
@@ -955,8 +981,9 @@ final class LockMusicCoordinator: ObservableObject {
         appearanceTask = scheduler.schedule(after: 0.032) { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
             self.appearanceTask = nil
-            guard self.state.visible, self.model.isSessionLocked,
-                  self.musicWindows.contains(where: \.isVisible) else { return }
+            guard self.state.visible, self.model.isSessionLocked else { return }
+            self.updateCardDemand()
+            guard self.model.lockMusicCardVisible else { return }
             self.appeared = true
             self.lyricsActive = true
         }
@@ -998,6 +1025,7 @@ final class LockMusicCoordinator: ObservableObject {
         overlayCheckTask?.cancel(); overlayCheckTask = nil
         notchCheckTask?.cancel(); notchCheckTask = nil
         subscriptions.removeAll()
+        desktopRefreshPending = false
         state.hide()
         sleeping = false
         lastLocked = nil

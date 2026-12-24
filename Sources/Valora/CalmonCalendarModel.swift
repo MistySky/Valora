@@ -227,38 +227,42 @@ final class CalmonCalendarModel {
         let totalCells = daysInMonth + offset
         let weekCount = max(4, Int(ceil(Double(totalCells) / 7.0)))
 
+        // The grid and detail are built synchronously from the same settings
+        // and time zone. Actual holiday reads still check their own gates.
+        let showsHolidays = holidayReadAllowed
+        let chinese = Self.lunarCalendar(in: display.timeZone)
         var newWeeks: [Week] = []
         var cursor = gridStart
         for weekIndex in 0..<weekCount {
             var days: [DayCell] = []
             for _ in 0..<7 {
-                days.append(makeCell(date: cursor, monthStart: monthStart, display: display))
+                days.append(makeCell(date: cursor, monthStart: monthStart, display: display,
+                                     chinese: chinese, showsHolidays: showsHolidays))
                 guard let next = display.date(byAdding: .day, value: 1, to: cursor) else { break }
                 cursor = next
             }
-            newWeeks.append(Week(id: "week-\(weekIndex)-\(days.first.map { Self.key($0.date, display) } ?? "")", days: days))
+            newWeeks.append(Week(id: "week-\(weekIndex)-\(days.first?.id ?? "")", days: days))
         }
         weeks = newWeeks
-        detail = makeDetail()
+        detail = makeDetail(chinese: chinese, showsHolidays: showsHolidays)
         menuBarText = makeMenuBarText()
     }
 
-    private func makeCell(date: Date, monthStart: Date, display: Calendar) -> DayCell {
-        let dayNumber = display.component(.day, from: date)
+    private func makeCell(date: Date, monthStart: Date, display: Calendar,
+                          chinese: Calendar, showsHolidays: Bool) -> DayCell {
+        let parts = display.dateComponents([.year, .month, .day, .weekday], from: date)
+        let dayNumber = parts.day ?? 0
         let isCurrentMonth = display.isDate(date, equalTo: monthStart, toGranularity: .month)
         let isToday = display.isDate(date, inSameDayAs: today)
         let isSelected = display.isDate(date, inSameDayAs: selectedDate)
         // Calendar.weekday: 1 = Sunday, 7 = Saturday.
-        let weekday = display.component(.weekday, from: date)
+        let weekday = parts.weekday ?? 0
         let isWeekend = weekday == 1 || weekday == 7
-        let lunar = lunarDate(for: date, calendar: display)
+        let lunar = lunarDate(for: date, chinese: chinese)
 
         let solarTerm = provider.solarTerm(on: date, calendar: display)
-        let marker = holidayReadAllowed ? provider.marker(on: date) : nil
-        var festivalShort: String?
-        if holidayReadAllowed, let first = provider.systemFestivals(on: date).first {
-            festivalShort = first.title
-        }
+        let marker = showsHolidays ? provider.marker(on: date) : nil
+        let festivalShort = showsHolidays ? provider.systemFestivals(on: date).first?.title : nil
         let secondLine: String?
         if let festivalShort {
             secondLine = festivalShort
@@ -271,7 +275,7 @@ final class CalmonCalendarModel {
         }
 
         let showsDot = festivalShort != nil || solarTerm != nil || marker != nil
-        var accessibility = "\(display.component(.year, from: date))年\(display.component(.month, from: date))月\(dayNumber)日 \(Self.weekdayNames[max(0, min(6, display.component(.weekday, from: date) - 1))])"
+        var accessibility = "\(parts.year ?? 0)年\(parts.month ?? 0)月\(dayNumber)日 \(Self.weekdayNames[max(0, min(6, weekday - 1))])"
         if Self.showLunar { accessibility += "，农历\(lunar.monthDay)" }
         if let solarTerm { accessibility += "，\(solarTerm)" }
         if let festivalShort { accessibility += "，\(festivalShort)" }
@@ -280,7 +284,7 @@ final class CalmonCalendarModel {
         if !isCurrentMonth { accessibility += "，邻月" }
 
         return DayCell(
-            id: Self.key(date, display),
+            id: Self.key(parts),
             date: date,
             dayNumber: dayNumber,
             isCurrentMonth: isCurrentMonth,
@@ -297,14 +301,13 @@ final class CalmonCalendarModel {
         )
     }
 
-    private func makeDetail() -> Detail {
-        let lunar = lunarDate(for: selectedDate, calendar: calendar)
+    private func makeDetail(chinese: Calendar, showsHolidays: Bool) -> Detail {
+        let lunar = lunarDate(for: selectedDate, chinese: chinese)
         let isoWeek = Self.isoWeekNumber(for: selectedDate, timeZone: calendar.timeZone)
-        let festivals = provider.detailFestivals(on: selectedDate).sorted {
+        let festivals = showsHolidays ? provider.detailFestivals(on: selectedDate).sorted {
             $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
-        let marker = holidayReadAllowed ? provider.marker(on: selectedDate) : nil
-        let visibleFestivals = holidayReadAllowed ? festivals : []
+        } : []
+        let marker = showsHolidays ? provider.marker(on: selectedDate) : nil
 
         var sourceNote: String?
         switch provider.sourceStatus {
@@ -314,10 +317,9 @@ final class CalmonCalendarModel {
             sourceNote = nil
         }
 
-        let year = calendar.component(.year, from: selectedDate)
-        let month = calendar.component(.month, from: selectedDate)
-        let day = calendar.component(.day, from: selectedDate)
-        let summaryDate = String(format: "%04d年%02d月%02d日（第%d周）", year, month, day, isoWeek)
+        let parts = calendar.dateComponents([.year, .month, .day], from: selectedDate)
+        let summaryDate = String(format: "%04d年%02d月%02d日（第%d周）",
+                                 parts.year ?? 0, parts.month ?? 0, parts.day ?? 0, isoWeek)
         let lunarSummary = "\(lunar.ganzhi)年（\(lunar.zodiac)）\(lunar.monthDay)"
 
         return Detail(
@@ -325,7 +327,7 @@ final class CalmonCalendarModel {
             summaryDate: summaryDate,
             lunarSummary: lunarSummary,
             relative: relativeText(for: selectedDate),
-            festivals: visibleFestivals,
+            festivals: festivals,
             marker: marker,
             sourceNote: sourceNote
         )
@@ -371,9 +373,17 @@ final class CalmonCalendarModel {
     // MARK: - Lunar
 
     func lunarDate(for date: Date, calendar: Calendar) -> LunarDate {
+        lunarDate(for: date, chinese: Self.lunarCalendar(in: calendar.timeZone))
+    }
+
+    private static func lunarCalendar(in timeZone: TimeZone) -> Calendar {
         var chinese = Calendar(identifier: .chinese)
-        chinese.timeZone = calendar.timeZone
+        chinese.timeZone = timeZone
         chinese.locale = Locale(identifier: "zh_CN")
+        return chinese
+    }
+
+    private func lunarDate(for date: Date, chinese: Calendar) -> LunarDate {
         let components = chinese.dateComponents([.year, .month, .day, .isLeapMonth], from: date)
         let cycleYear = components.year ?? 1
         let lunarYear = cycleYear + 1983
@@ -420,6 +430,10 @@ final class CalmonCalendarModel {
         observers.removeAll()
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
+    }
+
+    isolated deinit {
+        if started { stop() }
     }
 
     func setPanelVisibility(panel: Bool, calendarModule: Bool) {
@@ -503,8 +517,11 @@ final class CalmonCalendarModel {
     }
 
     nonisolated static func key(_ date: Date, _ calendar: Calendar) -> String {
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+        key(calendar.dateComponents([.year, .month, .day], from: date))
+    }
+
+    nonisolated private static func key(_ components: DateComponents) -> String {
+        String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
     }
 
     nonisolated static func isoWeekNumber(for date: Date, timeZone: TimeZone) -> Int {

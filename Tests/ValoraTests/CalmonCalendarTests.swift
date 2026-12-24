@@ -51,6 +51,62 @@ final class CalmonCalendarTests: XCTestCase {
         XCTAssertEqual(HolidayProvider().solarTerm(on: date(2026, 12, 22)), "冬至")
     }
 
+    func testSixWeekRebuildSamplesHolidayGateOnceForGridAndDetail() throws {
+        let calendar = makeCalendar()
+        let now = date(2021, 8, 1)
+        let start = calendar.startOfDay(for: now)
+        let end = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: start))
+        let provider = HolidayProvider(calendar: calendar, authorizationCheck: { false })
+        let records = ["测试节", "测试节（休）"].map { title in
+            HolidayEventRecord(id: title, title: title, start: start, end: end,
+                               calendarID: "fixture", calendarTitle: "测试节假日")
+        }
+        provider.applyFixture(records: records, range: DateInterval(start: start, end: end))
+        var allowed = true
+        var gateReads = 0
+        let model = CalmonCalendarModel(provider: provider, calendar: calendar, now: { now },
+                                        readGate: { gateReads += 1; return allowed })
+        let days = model.weeks.flatMap(\.days)
+        XCTAssertEqual(days.count, 42)
+        XCTAssertEqual(gateReads, 1)
+        let selected = try XCTUnwrap(days.first(where: \.isSelected))
+        XCTAssertEqual(selected.festivalShort, "测试节")
+        XCTAssertEqual(selected.badge, .holiday)
+        XCTAssertEqual(model.detail?.marker, .holiday)
+        XCTAssertEqual(model.detail?.festivals.count, 2)
+
+        allowed = false
+        gateReads = 0
+        model.rebuild()
+        XCTAssertEqual(gateReads, 1)
+        let hidden = try XCTUnwrap(model.weeks.flatMap(\.days).first(where: \.isSelected))
+        XCTAssertEqual(hidden.id, selected.id)
+        XCTAssertEqual(hidden.lunar, selected.lunar)
+        XCTAssertNil(hidden.festivalShort)
+        XCTAssertNil(hidden.badge)
+        XCTAssertNil(model.detail?.marker)
+        XCTAssertEqual(model.detail?.festivals.count, 0)
+    }
+
+    func testCalendarRebuildUsesDisplayTimeZoneForDayKeysLunarDatesAndSolarTerms() throws {
+        for zone in ["UTC", "Asia/Shanghai", "America/Los_Angeles"] {
+            let calendar = makeCalendar(zone)
+            let now = date(2026, 4, 5, zone)
+            let model = CalmonCalendarModel(calendar: calendar, now: { now })
+            let selected = try XCTUnwrap(model.weeks.flatMap(\.days).first(where: \.isSelected))
+            XCTAssertEqual(selected.id, "2026-04-05", zone)
+            XCTAssertEqual(selected.solarTerm, "清明", zone)
+            XCTAssertTrue(selected.accessibilityLabel.hasPrefix("2026年4月5日 星期日"), zone)
+            XCTAssertEqual(model.weeks.first?.id, "week-0-2026-03-30", zone)
+            for cell in model.weeks.flatMap(\.days) {
+                XCTAssertEqual(cell.id, CalmonCalendarModel.key(cell.date, calendar), zone)
+                XCTAssertEqual(cell.lunar, model.lunarDate(for: cell.date, calendar: calendar), zone)
+            }
+            model.select(date(2026, 9, 25, zone))
+            XCTAssertEqual(model.detail?.lunarSummary, "丙午年（马）八月十五", zone)
+        }
+    }
+
     func testResetToTodayUsesInjectedClock() {
         var now = date(2026, 10, 25)
         let model = CalmonCalendarModel(calendar: makeCalendar(), now: { now })

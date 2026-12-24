@@ -234,4 +234,23 @@ final class QQMusicLyricsTests: XCTestCase {
         XCTAssertEqual(lines[0].words.map(\.startMilliseconds), [1000, 1200, 1500, 1600])
         XCTAssertEqual(lines[0].words.map(\.durationMilliseconds), [200, 300, 100, 400])
     }
+
+    func testQRCWordTimingKeepsUnicodeRangesLocalToEachLine() {
+        let raw = """
+        [1000,800]夜(1000,150)🌙(1150,300)untimed
+        [bad,100]skip(1900,100)
+        [2000,700]👩‍🚀(2000,200) 出发(2200,500)
+        [3000,100]no markers
+        """
+        XCTAssertEqual(QRCParser.parse(raw), [
+            QRCLine(startMilliseconds: 1000, durationMilliseconds: 800, words: [
+                QRCWord(text: "夜", startMilliseconds: 1000, durationMilliseconds: 150),
+                QRCWord(text: "🌙", startMilliseconds: 1150, durationMilliseconds: 300)
+            ]),
+            QRCLine(startMilliseconds: 2000, durationMilliseconds: 700, words: [
+                QRCWord(text: "👩‍🚀", startMilliseconds: 2000, durationMilliseconds: 200),
+                QRCWord(text: " 出发", startMilliseconds: 2200, durationMilliseconds: 500)
+            ])
+        ])
+    }
 }

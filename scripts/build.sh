@@ -4,6 +4,14 @@
 set -eu
 project_root="$(cd "$(dirname "$0")/.." && pwd)"
 
+# Candidate builds always use the native renderer. Keep direct SwiftPM builds
+# available for comparing the two implementations.
+export VALORA_LYRICS_EXPERIMENT="${VALORA_LYRICS_EXPERIMENT-1}"
+if [[ "$VALORA_LYRICS_EXPERIMENT" != 1 ]]; then
+  print -u2 'Valora packaging requires VALORA_LYRICS_EXPERIMENT=1.'
+  exit 2
+fi
+
 python3 "$project_root/scripts/build_media_adapter.py"
 swift build --package-path "$project_root" --scratch-path "$project_root/.build" -c release \
   --product Valora

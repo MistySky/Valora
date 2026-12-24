@@ -59,15 +59,34 @@ final class LyricsCacheTests: XCTestCase {
         XCTAssertGreaterThan(disk.count, 0)
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         XCTAssertFalse(files.contains { $0.lastPathComponent.contains("one") || $0.lastPathComponent.contains("two") })
-        // Corrupt a disk entry and ensure a fresh cache removes it instead of
-        // exposing malformed data.
-        let file = try XCTUnwrap(files.first)
-        try Data("not-json".utf8).write(to: file)
+        // Directory order is unspecified. Whichever entries survived eviction
+        // must be invalidated on the next read of their actual key.
+        for file in files { try Data("not-json".utf8).write(to: file) }
         let fresh = LyricsCache(directory: directory, memoryEntryLimit: 50,
                                 memoryPayloadLimit: 5 * 1024 * 1024, diskByteLimit: 700)
-        let loaded = await fresh.get("one")
-        XCTAssertNil(loaded)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        for key in ["one", "two"] {
+            let loaded = await fresh.get(key)
+            XCTAssertNil(loaded)
+        }
+        let remaining = await fresh.diskStats()
+        XCTAssertEqual(remaining.count, 0)
+    }
+
+    func testLegacyLinesCanUpgradeWhileLegacyWordsAreReused() async throws {
+        let cache = LyricsCache(directory: directory)
+        let words = result("word")
+        let lines = LyricsFetchResult.timed(LyricTimeline(lines: [LyricLine(start: 0, text: "line")]))
+        await cache.put("legacy", result: words)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let file = try XCTUnwrap(files.first)
+        try JSONEncoder().encode(lines).write(to: file)
+        let oldLines = await LyricsCache(directory: directory).get("legacy")
+        XCTAssertEqual(oldLines?.result, lines)
+        XCTAssertEqual(oldLines?.retryWordTimingAfter, .distantPast)
+        try JSONEncoder().encode(words).write(to: file)
+        let oldWords = await LyricsCache(directory: directory).get("legacy")
+        XCTAssertEqual(oldWords?.result, words)
+        XCTAssertNil(oldWords?.retryWordTimingAfter)
     }
 
     func testFailuresAreNotCachedAndSameVersionOverwrites() async {
@@ -79,7 +98,7 @@ final class LyricsCacheTests: XCTestCase {
         await cache.put("key", result: result("first"))
         await cache.put("key", result: result("second"))
         let cached = await cache.get("key")
-        guard case .wordTimed(let timeline) = cached else {
+        guard case .wordTimed(let timeline) = cached?.result else {
             return XCTFail("expected cached word timing")
         }
         XCTAssertEqual(timeline.lines.first?.text, "second")
